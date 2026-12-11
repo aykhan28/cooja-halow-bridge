@@ -1,0 +1,602 @@
+diff --git a/bindings/python/wscript b/bindings/python/wscript
+index 245691a9b..aa4859636 100644
+--- a/bindings/python/wscript
++++ b/bindings/python/wscript
+@@ -88,19 +88,19 @@ def configure(conf):
+ 
+     try:
+         conf.load('python')
+-    except Errors.ConfigurationError, ex:
++    except Errors.ConfigurationError as ex:
+         conf.report_optional_feature("python", "Python Bindings", False,
+                                      "The python interpreter was not found")
+         return
+     try:
+         conf.check_python_version((2,3))
+-    except Errors.ConfigurationError, ex:
++    except Errors.ConfigurationError as ex:
+         conf.report_optional_feature("python", "Python Bindings", False,
+                                      "The python found version is too low (2.3 required)")
+         return
+     try:
+         conf.check_python_headers()
+-    except Errors.ConfigurationError, ex:
++    except Errors.ConfigurationError as ex:
+         conf.report_optional_feature("python", "Python Bindings", False,
+                                      "Python library or headers missing")
+         return
+@@ -412,13 +412,13 @@ class gen_ns3_compat_pymod_task(Task.Task):
+ 
+     def run(self):
+         assert len(self.outputs) == 1
+-        outfile = file(self.outputs[0].abspath(), "w")
+-        print >> outfile, "import warnings"
+-        print >> outfile, 'warnings.warn("the ns3 module is a compatibility layer '\
+-            'and should not be used in newly written code", DeprecationWarning, stacklevel=2)'
+-        print >> outfile
++        outfile = open(self.outputs[0].abspath(), "w")
++        print("import warnings", file=outfile)
++        print('warnings.warn("the ns3 module is a compatibility layer '\
++            'and should not be used in newly written code", DeprecationWarning, stacklevel=2)', file=outfile)
++        print(file=outfile)
+         for module in self.bld.env['PYTHON_MODULES_BUILT']:
+-            print >> outfile, "from ns.%s import *" % (module.replace('-', '_'))
++            print("from ns.%s import *" % (module.replace('-', '_')), file=outfile)
+         outfile.close()
+         return 0
+ 
+@@ -464,7 +464,7 @@ def build(bld):
+                     scan_modules.append(mod.name.split('ns3-')[1])
+         else:
+             scan_modules = Options.options.apiscan.split(',')
+-        print "Modules to scan: ", scan_modules
++        print("Modules to scan: ", scan_modules)
+         for target, cflags in scan_targets:
+             group = bld.get_group(bld.current_group)
+             for module in scan_modules:
+diff --git a/examples/tcp/tcp-variants-comparison.cc b/examples/tcp/tcp-variants-comparison.cc
+index 138de556e..de48c93de 100644
+--- a/examples/tcp/tcp-variants-comparison.cc
++++ b/examples/tcp/tcp-variants-comparison.cc
+@@ -221,15 +221,7 @@ int main (int argc, char *argv[])
+   float stop_time = start_time + duration;
+ 
+   // Select TCP variant
+-  if (transport_prot.compare ("TcpTahoe") == 0)
+-    {
+-      Config::SetDefault ("ns3::TcpL4Protocol::SocketType", TypeIdValue (TcpTahoe::GetTypeId ()));
+-    }
+-  else if (transport_prot.compare ("TcpReno") == 0)
+-    {
+-      Config::SetDefault ("ns3::TcpL4Protocol::SocketType", TypeIdValue (TcpReno::GetTypeId ()));
+-    }
+-  else if (transport_prot.compare ("TcpNewReno") == 0)
++  if (transport_prot.compare ("TcpNewReno") == 0)
+     {
+       Config::SetDefault ("ns3::TcpL4Protocol::SocketType", TypeIdValue (TcpNewReno::GetTypeId ()));
+     }
+diff --git a/scratch/rca/SimpleTCPClient.cc b/scratch/rca/SimpleTCPClient.cc
+index 8d6561b15..edc8ac6f1 100644
+--- a/scratch/rca/SimpleTCPClient.cc
++++ b/scratch/rca/SimpleTCPClient.cc
+@@ -90,6 +90,7 @@ bool stat_send(int sockfd, const char* buf) {
+ 			pos+=bytesSent;
+ 		}
+ 	}
++	return true;
+ }
+ 
+ void stat_close(int sockfd) {
+diff --git a/scratch/test/SimpleTCPClient.cc b/scratch/test/SimpleTCPClient.cc
+index 8d6561b15..edc8ac6f1 100644
+--- a/scratch/test/SimpleTCPClient.cc
++++ b/scratch/test/SimpleTCPClient.cc
+@@ -90,6 +90,7 @@ bool stat_send(int sockfd, const char* buf) {
+ 			pos+=bytesSent;
+ 		}
+ 	}
++	return true;
+ }
+ 
+ void stat_close(int sockfd) {
+diff --git a/scratch/test/TCPFirmwareServer.cc b/scratch/test/TCPFirmwareServer.cc
+index 57a78f44e..70f640539 100644
+--- a/scratch/test/TCPFirmwareServer.cc
++++ b/scratch/test/TCPFirmwareServer.cc
+@@ -113,7 +113,7 @@ void TCPFirmwareServer::SendFirmwareBlock(Address from) {
+ 			buf[i] = i % 256;
+ 		Write(from, buf, firmwareBlockSize);
+ 		WriteString(from, "~~~", true);
+-		delete buf;
++		delete[] buf;
+ 	}
+ }
+ 
+diff --git a/src/applications/model/tcp-client.cc b/src/applications/model/tcp-client.cc
+index 4deeb8cab..7535116bb 100755
+--- a/src/applications/model/tcp-client.cc
++++ b/src/applications/model/tcp-client.cc
+@@ -249,7 +249,7 @@ void TcpClient::ReceivePacket(Ptr<Socket> socket) {
+ 	NS_LOG_FUNCTION(this << socket);
+ 	Ptr<Packet> packet;
+ 	Address from;
+-	while (packet = socket->RecvFrom(from)) {
++	while ((packet = socket->RecvFrom(from))) {
+ 		m_packetReceived(packet, from);
+ 
+ 		NS_LOG_INFO(
+@@ -267,7 +267,7 @@ void TcpClient::ReceivePacket(Ptr<Socket> socket) {
+ 		packet->CopyData(buf, packet->GetSize());
+ 		for(uint32_t i = 0; i < packet->GetSize(); i++)
+ 			rxBuffer.push((char)buf[i]);
+-		delete buf;
++		delete[] buf;
+ 
+ 		OnDataReceived();
+ 	}
+@@ -286,7 +286,7 @@ void TcpClient::Write(char* data, int size) {
+ 			txBuffer.pop();
+ 		}
+ 		Send(block, m_size);
+-		delete block;
++		delete[] block;
+ 	}
+ }
+ 
+@@ -316,7 +316,7 @@ void TcpClient::Flush() {
+ 			txBuffer.pop();
+ 		}
+ 		Send(block, size);
+-		delete block;
++		delete[] block;
+ 	}
+ }
+ 
+@@ -326,7 +326,7 @@ std::string TcpClient::ReadString(int size) {
+ 	char* buf = new char[size];
+ 	int nrOfBytesRead = Read(buf, size);
+ 	auto msg = std::string(buf,nrOfBytesRead);
+-	delete buf;
++	delete[] buf;
+ 
+ 	//std::cout << "C: Read string (length: " << std::to_string((int)msg.size()) << ") '" << msg << "' " << std::endl;
+ 	return msg;
+diff --git a/src/internet/model/tcp-socket-base.h b/src/internet/model/tcp-socket-base.h
+index 7c47cd5e5..b09f2ba4a 100755
+--- a/src/internet/model/tcp-socket-base.h
++++ b/src/internet/model/tcp-socket-base.h
+@@ -1017,7 +1017,7 @@ protected:
+ 
+   TracedCallback<Address> m_retransmission;
+ 
+-private:
++protected:
+   TracedValue<TcpStates_t> m_state;         //!< TCP state
+ 
+ };
+diff --git a/src/netanim/wscript b/src/netanim/wscript
+index 3cb708532..e5f7661bb 100644
+--- a/src/netanim/wscript
++++ b/src/netanim/wscript
+@@ -7,22 +7,22 @@ NETANIM_RELEASE_NAME = "netanim-3.106"
+ 
+ 
+ def build (bld) :
+-	module = bld.create_ns3_module ('netanim', ['internet', 'mobility', 'wimax', 'wifi', 'csma', 'lte', 'uan', 'energy'])
+-	module.includes = '.'
+-	module.source = [
+-			  'model/animation-interface.cc',
+-		        ]
+-    	netanim_test = bld.create_ns3_module_test_library('netanim')
+-    	netanim_test.source = [
+-        	'test/netanim-test.cc',
++        module = bld.create_ns3_module ('netanim', ['internet', 'mobility', 'wimax', 'wifi', 'csma', 'lte', 'uan', 'energy'])
++        module.includes = '.'
++        module.source = [
++                          'model/animation-interface.cc',
++                        ]
++        netanim_test = bld.create_ns3_module_test_library('netanim')
++        netanim_test.source = [
++                'test/netanim-test.cc',
+         ]
+ 
+-	headers = bld(features='ns3header')
+-	headers.module = 'netanim'
+-	headers.source = [
+-			  'model/animation-interface.h',
+-  			 ]
++        headers = bld(features='ns3header')
++        headers.module = 'netanim'
++        headers.source = [
++                          'model/animation-interface.h',
++                         ]
+ 
+-	if (bld.env['ENABLE_EXAMPLES']) :
+-		bld.recurse('examples')
++        if (bld.env['ENABLE_EXAMPLES']) :
++                bld.recurse('examples')
+ 
+diff --git a/src/openflow/wscript b/src/openflow/wscript
+index 5b9327d5a..ca8d296fe 100644
+--- a/src/openflow/wscript
++++ b/src/openflow/wscript
+@@ -6,8 +6,8 @@ from waflib.Errors import WafError
+ 
+ def options(opt):
+     opt.add_option('--with-openflow',
+-		   help=('Path to OFSID source for NS-3 OpenFlow Integration support'),
+-		   default='', dest='with_openflow')
++                   help=('Path to OFSID source for NS-3 OpenFlow Integration support'),
++                   default='', dest='with_openflow')
+ 
+ REQUIRED_BOOST_LIBS = ['system', 'signals', 'filesystem']
+ 
+@@ -16,14 +16,14 @@ def required_boost_libs(conf):
+ 
+ def configure(conf):
+     if not conf.env['LIB_BOOST']:
+-	conf.report_optional_feature("openflow", "NS-3 OpenFlow Integration", False,
+-				     "Required boost libraries not found")
++        conf.report_optional_feature("openflow", "NS-3 OpenFlow Integration", False,
++                                     "Required boost libraries not found")
+ 
+         # Add this module to the list of modules that won't be built
+         # if they are enabled.
+         conf.env['MODULES_NOT_BUILT'].append('openflow')
+ 
+-	return 
++        return 
+ 
+     present_boost_libs = []
+     for boost_lib_name in conf.env['LIB_BOOST']:
+@@ -35,19 +35,19 @@ def configure(conf):
+ 
+     missing_boost_libs = [lib for lib in REQUIRED_BOOST_LIBS if lib not in present_boost_libs]
+     if missing_boost_libs != []:
+-	conf.report_optional_feature("openflow", "NS-3 OpenFlow Integration", False,
+-				     "Required boost libraries not found, missing: %s" % ', '.join(missing_boost_libs))
++        conf.report_optional_feature("openflow", "NS-3 OpenFlow Integration", False,
++                                     "Required boost libraries not found, missing: %s" % ', '.join(missing_boost_libs))
+ 
+         # Add this module to the list of modules that won't be built
+         # if they are enabled.
+         conf.env['MODULES_NOT_BUILT'].append('openflow')
+ 
+-	return 
++        return 
+ 
+     if Options.options.with_openflow:
+-	if os.path.isdir(Options.options.with_openflow):
+-	    conf.msg("Checking for OpenFlow location", ("%s (given)" % Options.options.with_openflow))
+-	    conf.env['WITH_OPENFLOW'] = os.path.abspath(Options.options.with_openflow)
++        if os.path.isdir(Options.options.with_openflow):
++            conf.msg("Checking for OpenFlow location", ("%s (given)" % Options.options.with_openflow))
++            conf.env['WITH_OPENFLOW'] = os.path.abspath(Options.options.with_openflow)
+     else:
+         # bake.py uses ../../build, while ns-3-dev uses ../openflow.
+         lib_to_check = 'libopenflow.a'
+@@ -59,19 +59,19 @@ def configure(conf):
+             conf.env['WITH_OPENFLOW'] = os.path.abspath(openflow_bake_build_dir)
+         elif os.path.isdir(openflow_dir):
+             conf.msg("Checking for OpenFlow location", ("%s (guessed)" % openflow_dir))
+-	    conf.env['WITH_OPENFLOW'] = os.path.abspath(openflow_dir)
++            conf.env['WITH_OPENFLOW'] = os.path.abspath(openflow_dir)
+         del openflow_bake_build_dir
+         del openflow_bake_lib_dir
+-	del openflow_dir
++        del openflow_dir
+     if not conf.env['WITH_OPENFLOW']:
+-	conf.msg("Checking for OpenFlow location", False)
+-	conf.report_optional_feature("openflow", "NS-3 OpenFlow Integration", False,
+-				     "OpenFlow not enabled (see option --with-openflow)")
++        conf.msg("Checking for OpenFlow location", False)
++        conf.report_optional_feature("openflow", "NS-3 OpenFlow Integration", False,
++                                     "OpenFlow not enabled (see option --with-openflow)")
+         # Add this module to the list of modules that won't be built
+         # if they are enabled.
+         conf.env['MODULES_NOT_BUILT'].append('openflow')
+ 
+-	return 
++        return 
+ 
+     test_code = '''
+ #include "openflow/openflow.h"
+@@ -164,8 +164,8 @@ def build(bld):
+         ]
+ 
+     if bld.env['OPENFLOW'] and bld.env['DL'] and bld.env['XML2']:
+-	obj.use.extend('OPENFLOW DL XML2'.split())
+-	obj_test.use.extend('OPENFLOW DL XML2'.split())
++        obj.use.extend('OPENFLOW DL XML2'.split())
++        obj_test.use.extend('OPENFLOW DL XML2'.split())
+ 
+     headers = bld(features='ns3header')
+     headers.module = 'openflow'
+@@ -173,16 +173,16 @@ def build(bld):
+         ]
+ 
+     if bld.env['ENABLE_OPENFLOW']:
+-	obj.source.append('model/openflow-interface.cc')
++        obj.source.append('model/openflow-interface.cc')
+         obj.source.append('model/openflow-switch-net-device.cc')
+-	obj.source.append('helper/openflow-switch-helper.cc')
++        obj.source.append('helper/openflow-switch-helper.cc')
+ 
+         obj.env.append_value('DEFINES', 'NS3_OPENFLOW')
+ 
+-	obj_test.source.append('test/openflow-switch-test-suite.cc')
+-	headers.source.append('model/openflow-interface.h')
++        obj_test.source.append('test/openflow-switch-test-suite.cc')
++        headers.source.append('model/openflow-interface.h')
+         headers.source.append('model/openflow-switch-net-device.h')
+-	headers.source.append('helper/openflow-switch-helper.h')
++        headers.source.append('helper/openflow-switch-helper.h')
+ 
+     if bld.env['ENABLE_EXAMPLES'] and bld.env['ENABLE_OPENFLOW']:
+         bld.recurse('examples')
+diff --git a/src/propagation/model/propagation-loss-model.h b/src/propagation/model/propagation-loss-model.h
+index 0906fd317..450a61418 100644
+--- a/src/propagation/model/propagation-loss-model.h
++++ b/src/propagation/model/propagation-loss-model.h
+@@ -509,7 +509,7 @@ public:
+    * \param referenceDistance reference distance
+    * \param referenceLoss reference path loss
+    */
+-  void SetReference (double referenceDistance, double referenceLoss, double frequency);
++  void SetReference (double referenceDistance, double referenceLoss, double frequency = 900e6);
+ 
+ private:
+   /**
+diff --git a/src/wifi/model/ap-wifi-mac.cc b/src/wifi/model/ap-wifi-mac.cc
+index 78cbdad11..d4068c933 100644
+--- a/src/wifi/model/ap-wifi-mac.cc
++++ b/src/wifi/model/ap-wifi-mac.cc
+@@ -480,8 +480,25 @@ ApWifiMac::ForwardDown (Ptr<const Packet> packet, Mac48Address from,
+   hdr.SetDsNotTo ();
+ 
+   int aid = 0;
+-  if (!to.IsBroadcast ())
++  // cooja-halow-bridge: IPv6 multicast (33:33:..) de grup adresidir; aşağıdaki AID araması
++  // yalnızca unicast içindir. Ayrıca aramayı sınır kontrollü yap (eski hali end()'i okuyup
++  // tabloda olmayan MAC için sonsuz döngüye giriyordu).
++  if (!to.IsGroup ())
+   {
++	  bool known = false;
++	  for (std::map<uint16_t, Mac48Address>::const_iterator it = m_AidToMacAddr.begin (); it != m_AidToMacAddr.end (); ++it)
++	    {
++	      if (it->second == to)
++	        {
++	          known = true;
++	          break;
++	        }
++	    }
++	  if (!known)
++	    {
++	      NS_LOG_DEBUG ("AP drops downlink to non-associated " << to);
++	      return;
++	    }
+ 	  /*for (auto it=m_AidToMacAddr.begin(); it != m_AidToMacAddr.end(); ++it){
+ 		  if (m_AidToMacAddr.find(aid)->second == to)
+ 			  break;
+diff --git a/src/wifi/model/edca-txop-n.cc b/src/wifi/model/edca-txop-n.cc
+index f2f369748..4d9e37886 100644
+--- a/src/wifi/model/edca-txop-n.cc
++++ b/src/wifi/model/edca-txop-n.cc
+@@ -554,7 +554,10 @@ EdcaTxopN::NotifyAccessGranted (void)
+           
+           //while (1)
+            // {
+-              if (!(!m_sleepList.find(m_currentHdr.GetAddr1())->second || m_sleepList.size ()== 0)) // "m_sleepList.size ()== 0" for non-ap stations
++              // cooja-halow-bridge: grup adresleri (IPv6 multicast 33:33:..) ve listede olmayan hedefler
++              // için find()==end() okunmasın (UB); yalnızca bilinen ve uyuyan unicast hedefte bekle
++              std::map<Mac48Address, bool>::const_iterator sleepIt = m_sleepList.find (m_currentHdr.GetAddr1 ());
++              if (!m_currentHdr.GetAddr1 ().IsGroup () && sleepIt != m_sleepList.end () && sleepIt->second)
+               // no sleep 
+                 {
+             	  return;
+diff --git a/src/wifi/model/s1g-raw-control.cc b/src/wifi/model/s1g-raw-control.cc
+index 4330d1673..2d8cec907 100644
+--- a/src/wifi/model/s1g-raw-control.cc
++++ b/src/wifi/model/s1g-raw-control.cc
+@@ -818,7 +818,8 @@ S1gRawCtr::LookupLastTransmission (uint16_t aid)
+         }
+     }
+ 
+-  NS_ASSERT ("ERROR OCUURS");
++  NS_FATAL_ERROR ("ERROR OCUURS");
++  return m_lastTransmissionList.end ();
+ }
+ 
+ 
+diff --git a/src/wscript b/src/wscript
+index b5fb7f4bf..4621b378f 100644
+--- a/src/wscript
++++ b/src/wscript
+@@ -406,7 +406,7 @@ class ns3pcfile_task(Task.Task):
+             if dep.startswith('ns3-'):
+                 dep_name = dep[4:]
+                 requires.append("libns%s-%s%s" % (wutils.VERSION, dep_name, env.BUILD_SUFFIX))
+-        print >> outfile, """\
++        print("""\
+ prefix=%s
+ libdir=%s
+ includedir=%s
+@@ -418,7 +418,7 @@ Libs: %s
+ Cflags: %s
+ Requires: %s\
+ """ % (prefix, libdir, includedir,
+-       name, name, wutils.VERSION, ' '.join(libs), ' '.join(cflags), ' '.join(requires))
++       name, name, wutils.VERSION, ' '.join(libs), ' '.join(cflags), ' '.join(requires)), file=outfile)
+         outfile.close()
+ 
+     def run(self):
+@@ -492,8 +492,8 @@ class ns3header_task(Task.Task):
+             up = m.update
+             up(self.__class__.__name__.encode())
+             for x in self.inputs + self.outputs:
+-                up(x.abspath())
+-            up(self.mode)
++                up(x.abspath().encode())
++            up(self.mode.encode())
+             if self.mode == 'remove':
+                 up(self.header_to_remove.abspath().encode())
+             self.uid_ = m.digest()
+@@ -515,13 +515,13 @@ class ns3header_task(Task.Task):
+             outputs = [node.abspath() for node in self.outputs]
+             for src, dst in zip(inputs, outputs):
+                 try:
+-                    os.chmod(dst, 0600)
++                    os.chmod(dst, 0o600)
+                 except OSError:
+                     pass
+                 shutil.copy2(src, dst)
+                 ## make the headers in builddir read-only, to prevent
+                 ## accidental modification
+-                os.chmod(dst, 0400)
++                os.chmod(dst, 0o400)
+             return 0
+         else:
+             assert len(self.inputs) == 0
+@@ -529,7 +529,7 @@ class ns3header_task(Task.Task):
+             out_file_name = self.header_to_remove.abspath()
+             try:
+                 os.unlink(out_file_name)
+-            except OSError, ex:
++            except OSError as ex:
+                 if ex.errno != 2:
+                     raise
+             return 0
+@@ -584,8 +584,8 @@ class ns3privateheader_task(Task.Task):
+             up = m.update
+             up(self.__class__.__name__.encode())
+             for x in self.inputs + self.outputs:
+-                up(x.abspath())
+-            up(self.mode)
++                up(x.abspath().encode())
++            up(self.mode.encode())
+             if self.mode == 'remove':
+                 up(self.header_to_remove.abspath().encode())
+             self.uid_ = m.digest()
+@@ -607,13 +607,13 @@ class ns3privateheader_task(Task.Task):
+             outputs = [node.abspath() for node in self.outputs]
+             for src, dst in zip(inputs, outputs):
+                 try:
+-                    os.chmod(dst, 0600)
++                    os.chmod(dst, 0o600)
+                 except OSError:
+                     pass
+                 shutil.copy2(src, dst)
+                 ## make the headers in builddir read-only, to prevent
+                 ## accidental modification
+-                os.chmod(dst, 0400)
++                os.chmod(dst, 0o400)
+             return 0
+         else:
+             assert len(self.inputs) == 0
+@@ -621,7 +621,7 @@ class ns3privateheader_task(Task.Task):
+             out_file_name = self.header_to_remove.abspath()
+             try:
+                 os.unlink(out_file_name)
+-            except OSError, ex:
++            except OSError as ex:
+                 if ex.errno != 2:
+                     raise
+             return 0
+@@ -659,41 +659,41 @@ class gen_ns3_module_header_task(Task.Task):
+             out_file_name = self.header_to_remove.abspath()
+             try:
+                 os.unlink(out_file_name)
+-            except OSError, ex:
++            except OSError as ex:
+                 if ex.errno != 2:
+                     raise
+             return 0
+         assert len(self.outputs) == 1
+         out_file_name = self.outputs[0].get_bld().abspath()#self.env)
+         header_files = [os.path.basename(node.abspath()) for node in self.inputs]
+-        outfile = file(out_file_name, "w")
++        outfile = open(out_file_name, "w")
+         header_files.sort()
+ 
+-        print >> outfile, """
++        print("""
+ #ifdef NS3_MODULE_COMPILATION
+ # error "Do not include ns3 module aggregator headers from other modules; these are meant only for end user scripts."
+ #endif
+ 
+ #ifndef NS3_MODULE_%s
+-    """ % (self.module.upper().replace('-', '_'),)
++    """ % (self.module.upper().replace('-', '_'),), file=outfile)
+ 
+     #     if self.module_deps:
+     #         print >> outfile, "// Module dependencies:"
+     #     for dep in self.module_deps:
+     #         print >> outfile, "#include \"%s-module.h\"" % dep
+ 
+-        print >> outfile
+-        print >> outfile, "// Module headers:"
++        print(file=outfile)
++        print("// Module headers:", file=outfile)
+         for header in header_files:
+-            print >> outfile, "#include \"%s\"" % (header,)
++            print("#include \"%s\"" % (header,), file=outfile)
+ 
+-        print >> outfile, "#endif"
++        print("#endif", file=outfile)
+ 
+         outfile.close()
+         return 0
+ 
+     def sig_explicit_deps(self):
+-        self.m.update('\n'.join([node.abspath() for node in self.inputs]))
++        self.m.update('\n'.join([node.abspath() for node in self.inputs]).encode())
+         return self.m.digest()
+ 
+     def unique_id(self):
+@@ -702,7 +702,7 @@ class gen_ns3_module_header_task(Task.Task):
+         except AttributeError:
+             "this is not a real hot zone, but we want to avoid surprizes here"
+             m = Utils.md5()
+-            m.update("ns-3-module-header-%s" % self.module)
++            m.update(("ns-3-module-header-%s" % self.module).encode())
+             self.uid = m.digest()
+             return self.uid
+ 
+diff --git a/wutils.py b/wutils.py
+index 33d745a23..f77537763 100644
+--- a/wutils.py
++++ b/wutils.py
+@@ -133,13 +133,13 @@ def run_argv(argv, env, os_env=None, cwd=None, force_no_valgrind=False):
+         else:
+             try:
+                 retval = subprocess.Popen(argv, env=proc_env, cwd=cwd).wait()
+-            except WindowsError, ex:
++            except WindowsError as ex:
+                 raise WafError("Command %s raised exception %s" % (argv, ex))
+     if retval:
+         signame = None
+         if retval < 0: # signal?
+             import signal
+-            for name, val in vars(signal).iteritems():
++            for name, val in vars(signal).items():
+                 if len(name) > 3 and name[:3] == 'SIG' and name[3] != '_':
+                     if val == -retval:
+                         signame = name
+@@ -167,7 +167,7 @@ def get_run_program(program_string, command_template=None):
+ 
+         try:
+             program_obj = find_program(program_name, env)
+-        except ValueError, ex:
++        except ValueError as ex:
+             raise WafError(str(ex))
+ 
+         program_node = program_obj.path.find_or_declare(program_obj.target)
+@@ -183,7 +183,7 @@ def get_run_program(program_string, command_template=None):
+         program_name = program_string
+         try:
+             program_obj = find_program(program_name, env)
+-        except ValueError, ex:
++        except ValueError as ex:
+             raise WafError(str(ex))
+ 
+         program_node = program_obj.path.find_or_declare(program_obj.target)

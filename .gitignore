@@ -1,0 +1,42 @@
+# Dış bağımlılıklar (third_party/ altına klonlanır, repoya girmez)
+third_party/*
+!third_party/.gitkeep
+
+# Loglar ve simülasyon çıktıları
+logs/*
+!logs/.gitkeep
+*.log
+*.testlog
+*.pcap
+*.pcapng
+*.tr
+
+# Build çıktıları
+build/
+cmake-build-*/
+.gradle/
+*.o
+*.a
+*.so
+*.elf
+*.hex
+*.map
+*.cooja
+*.native
+obj_*/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Editör / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Claude yerel ayarları
+.claude/settings.local.json
