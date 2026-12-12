@@ -18,6 +18,8 @@ given seed.
 > v0.2.0 (Phase 4A): combined closed-loop ablation (blacklisting + RAW phase alignment), ready-to-run example scenarios
 > ([`configs/README.md`](configs/README.md)) and upstream contribution packages for the ns-3 802.11ah fork
 > ([`docs/upstream_contributions/`](docs/upstream_contributions/)).
+> Phase 4B: publication-grade benchmark — 10-seed ablation, node scalability up to 50 TSCH nodes, traffic-load sweep
+> and Energest radio duty cycle with 95 % confidence intervals ([`docs/benchmark_results.md`](docs/benchmark_results.md)).
 
 ## Features
 
@@ -185,6 +187,28 @@ radio channels, two of which overlap the HaLow channel, 50 % background HaLow lo
   Phase 3B. Details, the control-frame format and the timing design are in
   [`docs/cross_layer.md`](docs/cross_layer.md#5-phase-3c-closed-loop-inside-cooja).
 
+### Publication benchmark (Phase 4B)
+
+100 runs of 120 s, four at a time (`analysis/run_publication_matrix.py --workers 4`, 52 min). Full report, tables,
+significance tests and limitations: [`docs/benchmark_results.md`](docs/benchmark_results.md).
+
+| Mean ± 95 % CI | Baseline | (a) Blacklisting | (b) RAW phase align | (c) Combined |
+|---|---|---|---|---|
+| Echo PDR, 6 nodes, 10 seeds | 71.6 ± 3.1 % | **95.5 ± 0.8 %** | 66.9 ± 1.9 % | 94.5 ± 0.9 % |
+| RTT median | **253 ± 34 ms** | 293 ± 38 ms | 305 ± 40 ms | 347 ± 64 ms |
+| Radio duty cycle, steady state | 10.08 ± 0.02 % | 10.14 ± 0.05 % | 10.06 ± 0.02 % | 10.15 ± 0.04 % |
+
+* **Scalability (N = 10, 25, 50, 5 seeds).** Combined keeps echo PDR at 86–91 % against 68–74 % for Baseline. A
+  single minimal-schedule TSCH cell collapses beyond about 12 one-hop senders, so the dense configurations
+  (`configs/scale_*.yaml`) use one border router and HaLow STA, each with its own RAW group, per cluster of up to
+  13 nodes.
+* **Traffic load (2–20 s interval).** The closed-loop gain falls from +25 PDR points at 2 s to +3 at 20 s:
+  blacklisting has a fixed learning cost of about 6 interference drops per run.
+* **Energest.** The radio duty cycle is dominated by idle listening in the shared cell (about 10 % in steady state
+  for every condition). Transmit time is 0.1–0.5 %.
+
+![Publication benchmark: 10-seed ablation](docs/figures/pub_fig1_ablation.png)
+
 ### Δ sweep (Phase 2.5)
 
 `L = Δ`, seeds 1, 2, 3, 60 s virtual each (`analysis/sweep_delta.py`, per-run data in
@@ -255,6 +279,11 @@ CONFIG=configs/example_industrial_closed_loop.yaml scripts/run_lockstep.sh "" lo
     --labels closed_loop_baseline=Baseline closed_loop_blacklist=Blacklisting "closed_loop_sync=RAW Phase Align" \
     closed_loop_combined=Combined --ablation closed_loop_baseline closed_loop_blacklist closed_loop_sync \
     closed_loop_combined
+
+# 7. Phase 4B publication matrix (10-seed ablation, N = 10/25/50, traffic sweep; ~52 min with 4 workers)
+.venv/bin/python analysis/run_publication_matrix.py --workers 4 --out logs/pub
+cp logs/pub/runs.csv analysis/pub_runs.csv
+.venv/bin/python analysis/pub_stats.py analysis/pub_runs.csv && .venv/bin/python analysis/plot_publication.py analysis/pub_runs.csv
 ```
 
 `scripts/run_lockstep.sh [sim_s] [run_dir]` options (environment): `CONFIG` (YAML scenario, default
@@ -298,14 +327,14 @@ header is rewritten only when a value changes, so regenerating into the same run
 
 | Path | Contents |
 |---|---|
-| `configs/` | YAML scenarios: `default.yaml` (v0.1.0 baseline), `multi_gw_10n.yaml` (2 BR, 10 nodes, 2 STA), `coexistence.yaml` / `coexistence_blacklist.yaml` (Phase 3B), `closed_loop_{baseline,blacklist,sync,combined}.yaml` (Phase 3C/4A), `example_*.yaml` (ready-to-run examples, [README](configs/README.md)) |
+| `configs/` | YAML scenarios: `default.yaml` (v0.1.0 baseline), `multi_gw_10n.yaml` (2 BR, 10 nodes, 2 STA), `coexistence.yaml` / `coexistence_blacklist.yaml` (Phase 3B), `closed_loop_{baseline,blacklist,sync,combined}.yaml` (Phase 3C/4A), `scale_{10,25,50}_{baseline,combined}.yaml` (Phase 4B scalability), `example_*.yaml` (ready-to-run examples, [README](configs/README.md)) |
 | `bridge/` | `sync_broker.py` (lockstep broker, protocol v2 + `CTRL`), `protocol.py`, `interference.py` (Sub-1 GHz coexistence model, closed-loop mode), `closed_loop.py` (HaLow beacon/RAW phase aligner), `fake_client.py` (discrete-event fake simulator), `tap_router.py` (Phase 1B host routing) |
 | `contiki-side/` | Contiki-NG applications, Cooja scenarios and the Java lockstep plugin ([README](contiki-side/README.md)) |
 | `ns3-side/` | ns-3 scenarios (`halow_lockstep_bridge.cc`, `halow_tap_bridge.cc`), fork patch and build shims ([README](ns3-side/README.md)) |
 | `scripts/` | scenario generator (`generate_scenario.py`), build, dependency and run orchestration scripts |
-| `analysis/` | run analyzers, Δ sweep, experiment matrix, figure generator and committed results ([README](analysis/README.md)) |
+| `analysis/` | run analyzers, Δ sweep, experiment matrix, Phase 4B publication matrix and statistics, figure generators and committed results ([README](analysis/README.md)) |
 | `tests/` | pytest suite for the broker, protocol, control channel, coexistence model, closed loop, scenario generator and analysis pipeline |
-| `docs/` | architecture, lockstep design, cross-layer/coexistence design ([`cross_layer.md`](docs/cross_layer.md)), measurement findings, `figures/` and `upstream_contributions/` (issue/PR texts and patches for the ns-3 fork, Contiki-NG notes) |
+| `docs/` | architecture, lockstep design, cross-layer/coexistence design ([`cross_layer.md`](docs/cross_layer.md)), benchmark report ([`benchmark_results.md`](docs/benchmark_results.md)), measurement findings, `figures/` and `upstream_contributions/` (issue/PR texts and patches for the ns-3 fork, Contiki-NG notes) |
 | `.github/workflows/` | CI (`ci.yml`) |
 
 ## Fixes to the ns-3-802.11ah fork

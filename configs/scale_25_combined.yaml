@@ -1,0 +1,58 @@
+# cooja-halow-bridge scenario: Phase 4B node scalability, N = 25 TSCH sender nodes, Combined closed loop.
+# Derived from closed_loop_combined.yaml (same coexistence model and cross-layer switches) and tuned for density:
+#  - the senders are split into 2 cluster(s) of at most 13 nodes, each with its own border router (RPL root,
+#    own /64 prefix) and its own HaLow STA. Pilot runs showed that one minimal-schedule TSCH cluster (one shared cell
+#    per slotframe) collapses beyond ~12 one-hop senders: at N = 25 and N = 50 in one cluster fewer than 3 % of the
+#    nodes stayed RPL-reachable and the uplink PDR fell to ~10 %, also with slotframe_length 2;
+#  - slotframe_length stays 3 (a shorter slotframe adds shared-cell capacity but raises idle listening and did not
+#    prevent the collapse); eb_period_s 4 (instead of 1) keeps enhanced beacons from occupying the shared cell;
+#  - traffic_interval_s 10 (instead of 2) keeps the offered load per shared cell comparable across N;
+#  - HaLow: 3 STAs (2 bridge STA(s) + 1 non-bridge STA, as in the 6-node configs), one RAW group per STA
+#    (raw_groups = num_stas), so every bridge STA owns its own RAW slot in each 102.4 ms beacon interval. Downlink
+#    frames for a dozing STA are buffered at the AP for at most one beacon interval, far below the 500 ms MaxDelay of
+#    the ns-3 Wi-Fi MAC queue, so no echo reply is dropped by queue aging.
+
+simulation:
+  duration_s: 120
+  delta_ms: 1.0
+  link_delay_ms: 1.0
+  seed: 1
+
+tsch_network:
+  num_nodes: 25
+  num_border_routers: 2
+  topology: star
+  star_radius_m: 30
+  slotframe_length: 3
+  traffic_interval_s: 10
+  payload_bytes: 24
+  telemetry_interval_s: 10
+  hopping_sequence: [11, 12, 13, 14, 15, 16, 17, 18]
+  eb_period_s: 4
+
+halow_network:
+  num_stas: 3
+  channel_mhz: 1
+  beacon_interval_ms: 102.4
+  dtim_period: 1
+  raw_groups: 3
+  raw_slot_duration_ms: auto
+
+cross_layer:
+  enabled: true
+  cooja_ctrl: true
+  tsch_blacklist: true
+  cross_layer_sync: true
+  sync_guard_us: 4000
+  sync_window_us: 40000     # arrive anywhere in the last 40 ms of the 48 ms RAW slot (minus the guard)
+
+coexistence:
+  enabled: true
+  mode: blacklist
+  halow_activity: ns3
+  halow_center_mhz: 906.5
+  tsch_hopping_sequence: [0, 8, 16, 20, 24, 32, 40, 48]
+  background_load: 0.5
+  per_overlap: 0.9
+  per_base: 0.0
+  blacklist_threshold: 3

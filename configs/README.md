@@ -45,3 +45,4 @@ Notes from tuning these examples:
 | `multi_gw_10n.yaml` | Phase 3A multi-gateway benchmark: 2 border routers, 10 nodes, 2 STAs |
 | `coexistence.yaml`, `coexistence_blacklist.yaml` | Phase 3B Sub-1 GHz coexistence model (PER only / with blacklist feedback) |
 | `closed_loop_baseline.yaml`, `closed_loop_blacklist.yaml`, `closed_loop_sync.yaml`, `closed_loop_combined.yaml` | Phase 3C/4A closed-loop ablation: baseline, channel blacklisting, RAW phase alignment and both combined ([results](../docs/cross_layer.md#results)) |
+| `scale_{10,25,50}_{baseline,combined}.yaml` | Phase 4B node scalability (N = 10, 25, 50 TSCH senders in 1, 2 and 4 clusters of at most 13 nodes, one border router and HaLow STA per cluster, one RAW group per STA), closed-loop baseline vs. combined ([results](../docs/benchmark_results.md#experiment-b-node-scalability)) |

@@ -118,8 +118,7 @@ def run_one(config: Path, seed: int, run_dir: Path, args) -> dict:
     if args.set:
         env["SET"] = " ".join(args.set)
     cmd = [str(ROOT / "scripts" / "run_lockstep.sh")]
-    if args.duration_s:
-        cmd.append(str(args.duration_s))
+    cmd.append(str(args.duration_s) if args.duration_s else "")   # run_lockstep.sh: [sim_s] [run_dir], positional
     cmd.append(str(run_dir))
     t0 = time.monotonic()
     with open(f"{run_dir}.out", "w") as f:
