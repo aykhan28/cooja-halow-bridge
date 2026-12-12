@@ -15,7 +15,7 @@ given seed.
 > Phase 3C: the control loop is closed inside Cooja — the border router applies interference-aware channel
 > blacklists to the live TSCH hopping sequence and TSCH senders align their uplink to the HaLow RAW phase — and every
 > run builds its firmware in a private directory.
-> Phase 4A (main): combined closed-loop ablation (blacklisting + RAW phase alignment), ready-to-run example scenarios
+> v0.2.0 (Phase 4A): combined closed-loop ablation (blacklisting + RAW phase alignment), ready-to-run example scenarios
 > ([`configs/README.md`](configs/README.md)) and upstream contribution packages for the ns-3 802.11ah fork
 > ([`docs/upstream_contributions/`](docs/upstream_contributions/)).
 
@@ -324,10 +324,27 @@ workarounds:
 | Python 2 build system, GCC 13 errors | waf and several modules do not build | Python 3 port of 5 build scripts, `imp`/`'rU'` shims, PEP 479 fix in waflib, C++ fixes (`delete[]`, missing returns, ...) |
 
 The patch is also available split into two upstream-ready packages (run-time fixes; Python 3/GCC 13 build), each
-with issue/pull-request text, in [`docs/upstream_contributions/`](docs/upstream_contributions/).
+with issue/pull-request text, in [`docs/upstream_contributions/`](docs/upstream_contributions/); both have been
+submitted upstream (see [Upstream contributions](#upstream-contributions)).
 
 Known limitation: the fork serializes some S1G beacon fields uninitialized, so pcaps differ between identical runs in
 those bytes only; determinism is therefore judged on the event and delivery traces.
+
+## Upstream contributions
+
+The fixes this project needed in the imec ns-3 802.11ah fork have been submitted to
+[imec-idlab/IEEE-802.11ah-ns-3](https://github.com/imec-idlab/IEEE-802.11ah-ns-3) as two independent pull requests,
+each based on the pinned commit `771764a23`:
+
+| Pull request | Branch | Scope | Package |
+|---|---|---|---|
+| [#29: wifi: fix AP downlink hang on group/unknown addresses and memory errors](https://github.com/imec-idlab/IEEE-802.11ah-ns-3/pull/29) | `fix/ipv6-multicast-and-memory-safety` | `ApWifiMac::ForwardDown` hang on IPv6 multicast, `end()` dereferences in `EdcaTxopN` and `S1gRawCtr`, `new[]`/`delete` mismatches | [text](docs/upstream_contributions/ns3_80211ah_critical_bugfixes.md), [patch](docs/upstream_contributions/ns3_80211ah_critical_bugfixes.patch) |
+| [#30: build: support Python 3 and GCC 13 toolchains](https://github.com/imec-idlab/IEEE-802.11ah-ns-3/pull/30) | `fix/python3-gcc13-build` | Python 3 port of the waf scripts, GCC 13 C++ build errors | [text](docs/upstream_contributions/ns3_80211ah_py3_gcc13.md), [patch](docs/upstream_contributions/ns3_80211ah_py3_gcc13.patch) |
+
+Until they are merged, this repository keeps applying the combined patch
+`ns3-side/patches/0001-py3-gcc13-build-fixes.patch` to the pinned commit. Notes on the Contiki-NG side, where no
+upstream change was required, are in
+[`docs/upstream_contributions/contiki_ng_notes.md`](docs/upstream_contributions/contiki_ng_notes.md).
 
 ## Citing
 
@@ -338,7 +355,7 @@ If you use this software in academic work, please cite it as:
   author  = {aykhan28},
   title   = {cooja-halow-bridge: Deterministic Lockstep Co-Simulation of Contiki-NG/Cooja TSCH and ns-3 IEEE 802.11ah},
   year    = {2026},
-  version = {0.1.0},
+  version = {0.2.0},
   url     = {https://github.com/aykhan28/cooja-halow-bridge},
   license = {MIT}
 }

@@ -1,5 +1,7 @@
 # ns-3 802.11ah: critical runtime fixes (issue and pull request text)
 
+Submitted upstream: [imec-idlab/IEEE-802.11ah-ns-3#29](https://github.com/imec-idlab/IEEE-802.11ah-ns-3/pull/29).
+
 Target: [imec-idlab/IEEE-802.11ah-ns-3](https://github.com/imec-idlab/IEEE-802.11ah-ns-3), base commit
 `771764a23e7b204ed398cc10731394812b4ff409` (2021-05-17).
 Patch: [`ns3_80211ah_critical_bugfixes.patch`](ns3_80211ah_critical_bugfixes.patch) (`git am` format, 5 files,
