@@ -8,8 +8,23 @@ ZeroMQ broker, so a run is independent of host load, needs no root privileges, a
 given seed.
 
 > Status: research prototype. v0.1.0: one border router, three TSCH nodes, one 802.11ah AP and one STA.
-> Phase 3A (main): scenarios from YAML, 1–8 border routers with separate IPv6 prefixes, 1–63 ghost STAs in RAW groups,
+> Phase 3A: scenarios from YAML, 1–8 border routers with separate IPv6 prefixes, 1–63 ghost STAs in RAW groups,
 > and per-node Energest / per-STA MAC telemetry.
+> Phase 3B (main): a deterministic cross-layer control channel (`CTRL`), an optional Sub-1 GHz HaLow/TSCH
+> coexistence model driven by ns-3's real HaLow TX timeline, and an experiment-matrix and plotting pipeline.
+
+## Features
+
+| Area | What you get |
+|---|---|
+| Lockstep co-simulation | Cooja and ns-3 advance in virtual-time windows `[T, T+Δ)` through a ZeroMQ broker; zero clock drift and byte-identical reruns for a seed |
+| Multi-gateway networks (3A) | 1–8 border routers, each an RPL root with its own IPv6 prefix, served by 1–63 802.11ah ghost STAs in RAW groups |
+| YAML scenario generator (3A) | one file → Cooja `.csc`, ns-3 and broker arguments, Contiki compile-time header; star, grid, random-disk or manual topologies |
+| Telemetry (3A) | per-node Energest radio duty cycle and energy, TSCH/RPL state, per-STA HaLow MAC/PHY statistics |
+| Cross-layer control API (3B) | `CTRL` records between simulators and broker (HaLow TX timeline, beacon/RAW configuration, traffic periods, channel blacklists), routed deterministically at window boundaries; legacy clients unaffected |
+| Sub-1 GHz coexistence (3B) | HaLow vs. 802.15.4g TSCH spectral/temporal overlap on the border router's hop, seeded PER, optional channel-blacklist feedback |
+| Benchmarks and figures (3B) | `run_matrix.py` (scenarios × seeds → CSV) and `plot_results.py` (segment latency, RTT CDF, per-node duty cycle and PDR as PDF/PNG) |
+| CI | GitHub Actions: pyflakes, pytest (broker, protocol, CTRL, coexistence, generator, analysis), generator and shell checks |
 
 ## Architecture
 
@@ -30,6 +45,10 @@ given seed.
 3. The broker routes every packet by longest-prefix match on the IPv6 destination, delays it by the link delay `L`
    (`t_rx = t_tx + L`) and delivers it in the `ADVANCE` of the window that contains `t_rx`, in a deterministic order.
    With `Δ ≤ L` a packet can never arrive in the past (conservative synchronization: zero causality errors).
+
+4. Optionally (Phase 3B), clients announce `caps: ["ctrl"]` and exchange `CTRL` records (e.g. ns-3's HaLow PHY TX
+   timeline). The broker routes them at the window boundary in `(t_us, sender, index)` order and delivers them in the
+   next `ADVANCE`; records addressed to `broker` drive the coexistence model ([`docs/cross_layer.md`](docs/cross_layer.md)).
 
 The Cooja side replaces `tunslip6`: the plugin answers the border router's `?P` prefix request, deframes SLIP and
 injects deliveries back as SLIP. The ns-3 side replaces `TapBridge`: a ghost STA without an IP stack injects packets
@@ -83,6 +102,47 @@ is node 4, the two-hop node: it is associated to TSCH but has not joined RPL at 
 packet at 56 s (one of the 17). Cooja native motes model radio states but not MCU low-power modes, so energy is reported for the radio
 (CC2420-class currents from the scenario's `energy_model`).
 
+### Cross-layer control and Sub-1 GHz coexistence (Phase 3B)
+
+Experiment matrix: four scenarios × seeds 1–3, 120 s virtual time each, Δ = L = 1 ms
+(`analysis/run_matrix.py`, summary in [`analysis/results_matrix.csv`](analysis/results_matrix.csv)). The coexistence
+scenarios are the baseline network with the coexistence model on: 16 TSCH channels (915 MHz band, 200 kHz), two of which
+(20, 24) overlap the 1 MHz HaLow channel, HaLow activity taken from ns-3's real AP/STA PHY TX timeline over `CTRL`, 30 %
+background HaLow load, PER 0.9 on overlap.
+
+| Totals over 3 seeds | Baseline | Coexistence, PER | Coexistence, blacklist | Multi-gateway |
+|---|---|---|---|---|
+| Uplink at the AP / echo received | 165/165, 150/165 | 157/165, 147/165 | 158/165, 148/165 | 596/596, 586/596 |
+| Losses on the BR's TSCH hop (coexistence, uplink + downlink) | – | 8 + 2 | 7 + 2 | – |
+| Other losses (HaLow downlink final failures) | 15 | 8 | 8 | 10 |
+| TSCH hops checked / overlapping (time and frequency) | – | 314 / 10 | 315 / 9 | – |
+| Channels blacklisted | – | – | channel 20 at 110.3 s (seed 3) | – |
+| `CTRL` records from ns-3 (`halow_config` + `halow_tx`) | – | 4242 | 4246 | – |
+| RTT median / p95 (pooled) | 133.7 / 396.7 ms | 134.4 / 456.7 ms | 133.7 / 456.7 ms | 480.9 / 1743.9 ms |
+| Clock drift | 0.0 ms | 0.0 ms | 0.0 ms | 0.0 ms |
+
+* With both Phase 3B features off, a 60 s seed 1 baseline run is byte-identical to the Phase 3A run (delivery trace,
+  Cooja events, ns-3 events, virtual CSV). With them on, a rerun is byte-identical including `ctrl_trace.jsonl`.
+* Every coexistence loss is attributed by the analysis to the border router's TSCH hop
+  (`coexistence_tsch_uplink/downlink`); dropping packets also changes later HaLow contention, which is why the HaLow
+  downlink failures differ from the baseline.
+* With three nodes sending every 5 s, the blacklist threshold (3 overlaps) is reached late or not at all in 120 s,
+  so blacklisting changes little here; the feedback loop is exercised directly by `tests/test_interference.py`.
+
+Figures (PDF and 300 dpi PNG in [`docs/figures/`](docs/figures/), regenerated with `analysis/plot_results.py`):
+
+| Segment latency decomposition | RTT CDF |
+|---|---|
+| ![Mean latency per segment](docs/figures/fig_segment_latency.png) | ![RTT CDF](docs/figures/fig_rtt_cdf.png) |
+
+![Per-node radio duty cycle and echo PDR](docs/figures/fig_node_energy_pdr.png)
+
+In the multi-gateway network the TSCH segments dominate (uplink 370 ms, downlink 220 ms mean of 674 ms) because ten
+nodes share the minimal-schedule cell of a 7-slot slotframe. The HaLow uplink takes 4 ms in the baseline and 16 ms
+with two STAs sharing the beacon interval as RAW slots; the HaLow downlink takes 61–69 ms in every scenario, since
+the AP buffers each echo for the dozing STA until it wakes up again. Node 4 of the baseline (two hops) has the highest duty
+cycle because it keeps listening until it joins RPL.
+
 ### Δ sweep (Phase 2.5)
 
 `L = Δ`, seeds 1, 2, 3, 60 s virtual each (`analysis/sweep_delta.py`, per-run data in
@@ -135,11 +195,18 @@ scripts/run_lockstep.sh "" logs/run-a                                # configs/d
 scripts/run_lockstep.sh "" logs/run-b
 .venv/bin/python analysis/analyze_lockstep.py logs/run-a --compare logs/run-b --pretty
 CONFIG=configs/multi_gw_10n.yaml scripts/run_lockstep.sh "" logs/run-multi
+CONFIG=configs/coexistence.yaml scripts/run_lockstep.sh "" logs/run-coex        # Phase 3B coexistence model
+
+# 5. Experiment matrix and figures (Phase 3B)
+.venv/bin/python analysis/run_matrix.py configs/default.yaml configs/coexistence.yaml \
+    configs/coexistence_blacklist.yaml configs/multi_gw_10n.yaml --seeds 1 2 3 --duration-s 120 \
+    --out logs/matrix-3b --csv analysis/results_matrix.csv
+.venv/bin/python analysis/plot_results.py analysis/results_matrix.csv --out docs/figures
 ```
 
 `scripts/run_lockstep.sh [sim_s] [run_dir]` options (environment): `CONFIG` (YAML scenario, default
 `configs/default.yaml`), `NS3=real|fake` (fake = Python echo client instead of ns-3), `SEED`, `DELTA_US`, `LINK_US`
-(override the YAML values), `PORT`, `TIMEOUT_S`. The Δ sweep is `analysis/sweep_delta.py --deltas 0.5 1 2 5 --seeds 1 2 3`.
+(override the YAML values), `SET` (space-separated `section.key=value` generator overrides), `PORT`, `TIMEOUT_S`. The Δ sweep is `analysis/sweep_delta.py --deltas 0.5 1 2 5 --seeds 1 2 3`.
 The Phase 1B real-time pipeline is still available as `scripts/run_all.sh` (requires tshark and unprivileged user namespaces).
 
 ## Scenario configuration
@@ -154,6 +221,8 @@ arguments, a resolved `scenario.json`, and the Contiki compile-time header `cont
 | `tsch_network` | `num_nodes`, `num_border_routers`, `topology` (`star`, `grid`, `random_disk`, `manual` + `positions`), `tx_range_m`, `interference_range_m`, `star_radius_m`, `grid_spacing_m`, `disk_radius_m`, `topology_seed`, `slotframe_length`, `traffic_interval_s`, `payload_bytes`, `telemetry_interval_s` |
 | `halow_network` | `num_stas`, `channel_mhz` (1, 2), `beacon_interval_ms`, `dtim_period`, `raw_groups`, `raw_slot_duration_ms` (`auto` or ms), `distance_m` |
 | `energy_model` | `voltage_v`, `current_ma` (`tx`, `listen`, `cpu`, `lpm`, `deep_lpm`) for the analysis |
+| `cross_layer` (3B) | `enabled`: ns-3 HaLow TX telemetry over `CTRL` and the broker's `ctrl_trace.jsonl` |
+| `coexistence` (3B) | `enabled`, `mode` (`per`, `blacklist`), `seed`, `halow_activity` (`ns3`, `model`), `halow_center_mhz`, `tsch_ch0_mhz`, `tsch_channel_spacing_mhz`, `tsch_channel_bw_mhz`, `tsch_hopping_sequence`, `tsch_timeslot_us`, `tsch_tx_offset_us`, `tsch_frame_us`, `beacon_airtime_us`, `beacon_phase_us`, `background_load`, `data_rate_kbps`, `preamble_us`, `per_overlap`, `per_base`, `blacklist_threshold` ([details](docs/cross_layer.md)) |
 
 Border routers are motes 1..B and senders B+1..B+N. Senders are split into B contiguous clusters, each laid out
 around its border router, and clusters are placed further apart than the interference range, so each cluster is an
@@ -174,14 +243,15 @@ firmware rebuilds to scenario changes; run scenarios with different compile-time
 
 | Path | Contents |
 |---|---|
-| `configs/` | YAML scenarios: `default.yaml` (v0.1.0 baseline), `multi_gw_10n.yaml` (2 BR, 10 nodes, 2 STA) |
-| `bridge/` | `sync_broker.py` (lockstep broker, protocol v2), `protocol.py`, `fake_client.py` (discrete-event fake simulator), `tap_router.py` (Phase 1B host routing) |
+| `configs/` | YAML scenarios: `default.yaml` (v0.1.0 baseline), `multi_gw_10n.yaml` (2 BR, 10 nodes, 2 STA), `coexistence.yaml` / `coexistence_blacklist.yaml` (Phase 3B) |
+| `bridge/` | `sync_broker.py` (lockstep broker, protocol v2 + `CTRL`), `protocol.py`, `interference.py` (Sub-1 GHz coexistence model), `fake_client.py` (discrete-event fake simulator), `tap_router.py` (Phase 1B host routing) |
 | `contiki-side/` | Contiki-NG applications, Cooja scenarios and the Java lockstep plugin ([README](contiki-side/README.md)) |
 | `ns3-side/` | ns-3 scenarios (`halow_lockstep_bridge.cc`, `halow_tap_bridge.cc`), fork patch and build shims ([README](ns3-side/README.md)) |
 | `scripts/` | scenario generator (`generate_scenario.py`), build, dependency and run orchestration scripts |
-| `analysis/` | run analyzers, Δ sweep and committed results ([README](analysis/README.md)) |
-| `tests/` | pytest suite for the broker, protocol and scenario generator |
-| `docs/` | architecture, lockstep design and measurement findings |
+| `analysis/` | run analyzers, Δ sweep, experiment matrix, figure generator and committed results ([README](analysis/README.md)) |
+| `tests/` | pytest suite for the broker, protocol, control channel, coexistence model, scenario generator and analysis pipeline |
+| `docs/` | architecture, lockstep design, cross-layer/coexistence design ([`cross_layer.md`](docs/cross_layer.md)), measurement findings and `figures/` |
+| `.github/workflows/` | CI (`ci.yml`) |
 
 ## Fixes to the ns-3-802.11ah fork
 

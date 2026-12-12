@@ -73,6 +73,11 @@ Rules:
 Backward compatibility: the existing `tests/test_sync_broker.py` tests v1 behavior; in v2, the immediate `PKT` forwarding test
 is replaced by a "batched delivery inside ADVANCE" test.
 
+Phase 3B extends protocol v2 compatibly (still `proto: 2`): an optional `caps: ["ctrl"]` in `HELLO`, a `CTRL`
+client→broker message sent before `READY`, and an optional `ctrl` list in `ADVANCE` for ctrl-capable clients only.
+Control records are routed at window boundaries in `(t_us, sender, index)` order and delivered one window later.
+See [`cross_layer.md`](cross_layer.md).
+
 ## 5. Cooja Client: `contiki-side/cooja-lockstep/` (Java plugin)
 
 **Choice:** A **compiled Java plugin** instead of ScriptRunner JS (testable, independent of the JS engine/parse conversions and

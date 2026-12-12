@@ -8,6 +8,10 @@ Two roles:
 
     python3 -m bridge.fake_client --name cooja --role source --prefix fd00::/64 --addr fd00::202:2:2:2 \
         --peer fd01::1 --connect tcp://127.0.0.1:5555
+
+Cross-layer control (Phase 3B, optional): with --ctrl the client announces caps:["ctrl"] and logs received CTRL
+records; a source with --ctrl-peer sends a `traffic_period` notice (BR -> AP direction) in its first window, and
+an echo client with --halow-telemetry reports the airtime of each echo as `halow_tx` to the broker (like ns-3).
 """
 from __future__ import annotations
 
@@ -23,9 +27,9 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from bridge.protocol import ADVANCE, BYE, Msg, ProtocolError, hello, ready
+    from bridge.protocol import ADVANCE, BYE, CAP_CTRL, Msg, ProtocolError, ctrl, hello, ready
 else:
-    from .protocol import ADVANCE, BYE, Msg, ProtocolError, hello, ready
+    from .protocol import ADVANCE, BYE, CAP_CTRL, Msg, ProtocolError, ctrl, hello, ready
 
 UDP_SPORT, UDP_DPORT = 8765, 9000
 
@@ -83,8 +87,12 @@ class FakeSim:
     t_us: int = 0
     events: list = field(default_factory=list)   # heap: (t, seq, kind, data)
     log: list = field(default_factory=list)      # deterministic event log
+    ctrl: bool = False           # announce caps:["ctrl"]
+    ctrl_peer: str = ""          # source: send traffic_period CTRL to this client
+    halow_telemetry: bool = False  # echo: send halow_tx CTRL (echo airtime) to the broker
     _seq: int = 0
     _tx_seq: int = 0
+    ctrl_out: list = field(default_factory=list)  # (t_us, dst, kind, data) produced in the current window
 
     def __post_init__(self):
         self.rng = random.Random(self.seed)
@@ -99,8 +107,19 @@ class FakeSim:
         heapq.heappush(self.events, (t, self._seq, kind, data))
 
     # ---- lockstep step ----
-    def step(self, until_us: int, deliveries: list[dict]) -> list[tuple[int, bytes]]:
-        """Process window [t_us, until_us); return list of (t_tx, packet) sent in this window."""
+    @staticmethod
+    def airtime_us(nbytes: int) -> int:
+        return 560 + -(-nbytes * 8 * 1000 // 300)   # S1G 1 MHz MCS0 preamble + payload at 300 kb/s
+
+    def step(self, until_us: int, deliveries: list[dict], ctrl_in: list[dict] = ()) -> list[tuple[int, bytes]]:
+        """Process window [t_us, until_us); return list of (t_tx, packet) sent in this window.
+        CTRL records produced in the window are left in self.ctrl_out."""
+        self.ctrl_out = []
+        for r in ctrl_in:
+            self.log.append(("ctrl", self.t_us, r["kind"], r["src_client"], r["t_us"]))
+        if self.ctrl_peer and self.role == "source" and self.t_us == 0:
+            self.ctrl_out.append((0, self.ctrl_peer, "traffic_period",
+                                  {"node": self.node, "period_us": self.period_us, "jitter_us": self.jitter_us}))
         for d in deliveries:
             t_rx = int(d["t_rx_us"])
             if not (self.t_us <= t_rx < until_us):
@@ -127,6 +146,9 @@ class FakeSim:
             elif kind == "echo":
                 out.append((t, data))
                 self.log.append(("echo_tx", t))
+                if self.halow_telemetry:
+                    self.ctrl_out.append((t, "broker", "halow_tx",
+                                          {"intervals": [[t, self.airtime_us(len(data)), 0]]}))
         self.t_us = until_us
         return out
 
@@ -139,7 +161,8 @@ class FakeSim:
         s.RCVTIMEO = recv_timeout_ms
         s.connect(connect)
         try:
-            s.send(hello(self.name, self.prefixes).encode())
+            caps = [CAP_CTRL] if self.ctrl or self.ctrl_peer or self.halow_telemetry else []
+            s.send(hello(self.name, self.prefixes, caps).encode())
             while True:
                 m = Msg.decode(s.recv())
                 if m.type == BYE:
@@ -147,7 +170,9 @@ class FakeSim:
                 if m.type != ADVANCE:
                     raise ProtocolError(f"{self.name}: unexpected {m.type}")
                 until = int(m.body["until_us"])
-                pkts = self.step(until, m.body.get("pkts", []))
+                pkts = self.step(until, m.body.get("pkts", []), m.body.get("ctrl", []))
+                for t, dst, kind, data in self.ctrl_out:
+                    s.send(ctrl(self.name, t, dst, kind, data).encode())
                 s.send(ready(self.name, until, pkts).encode())
         finally:
             s.close()
@@ -168,9 +193,13 @@ def main(argv=None) -> int:
     ap.add_argument("--log", type=Path, help="deterministic event log (JSONL)")
     ap.add_argument("--connect", default="tcp://127.0.0.1:5555")
     ap.add_argument("--recv-timeout-ms", type=int, default=10000)
+    ap.add_argument("--ctrl", action="store_true", help="announce caps:[\"ctrl\"] and log received CTRL records")
+    ap.add_argument("--ctrl-peer", default="", help="source: send a traffic_period CTRL to this client")
+    ap.add_argument("--halow-telemetry", action="store_true", help="echo: report echo airtime as halow_tx CTRL")
     a = ap.parse_args(argv)
     sim = FakeSim(a.name, a.role, a.prefix, a.addr, a.peer, a.period_us, start_us=a.start_us,
-                  jitter_us=a.jitter_us, proc_us=a.proc_us, seed=a.seed)
+                  jitter_us=a.jitter_us, proc_us=a.proc_us, seed=a.seed, ctrl=a.ctrl, ctrl_peer=a.ctrl_peer,
+                  halow_telemetry=a.halow_telemetry)
     reason = sim.run(a.connect, a.recv_timeout_ms)
     if a.log:
         a.log.write_text("".join(json.dumps(e) + "\n" for e in sim.log))

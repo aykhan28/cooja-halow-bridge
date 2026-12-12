@@ -7,6 +7,7 @@
 #
 # Env: CONFIG=configs/default.yaml  NS3=real|fake (real: halow_lockstep_bridge, fake: bridge/fake_client.py echo)
 #      SEED, DELTA_US, LINK_US (override the YAML values when set)  PORT=5590 TIMEOUT_S=1800
+#      SET="section.key=value ..." (extra generate_scenario.py --set overrides, space separated)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIG="${CONFIG:-$ROOT/configs/default.yaml}"
@@ -32,12 +33,13 @@ GEN=(--out "$RUN_DIR" --broker "$EP" --recv-timeout-ms 600000)
 [ -z "${SEED:-}" ] || GEN+=(--seed "$SEED")
 [ -z "${DELTA_US:-}" ] || GEN+=(--delta-us "$DELTA_US")
 [ -z "${LINK_US:-}" ] || GEN+=(--link-us "$LINK_US")
+for kv in ${SET:-}; do GEN+=(--set "$kv"); done
 "$PY" "$ROOT/scripts/generate_scenario.py" "$CONFIG" "${GEN[@]}" > "$RUN_DIR/generate.json"
 # shellcheck disable=SC1091
 . "$RUN_DIR/scenario.env"
 printf 'DEFAULT_PROJECTDIRS=%s\n' "$PLUGIN" > "$RUN_DIR/cooja.user.properties"
 cat > "$RUN_DIR/params.txt" <<EOF
-sim_s=$SIM_S ns3=$NS3_MODE seed=$SEED delta_us=$DELTA_US link_us=$LINK_US endpoint=$EP config=$(basename "$CONFIG") stas=$NUM_STAS brs=$NUM_BRS nodes=$NUM_NODES
+sim_s=$SIM_S ns3=$NS3_MODE seed=$SEED delta_us=$DELTA_US link_us=$LINK_US endpoint=$EP config=$(basename "$CONFIG") stas=$NUM_STAS brs=$NUM_BRS nodes=$NUM_NODES ctrl=${CTRL_ENABLED:-0} coexistence=${COEXISTENCE_ENABLED:-0}
 EOF
 mapfile -t BROKER_ARGS < "$RUN_DIR/broker.args"
 mapfile -t NS3_ARGS < "$RUN_DIR/ns3.args"
@@ -51,7 +53,8 @@ cd "$ROOT"
 BROKER=$!; PIDS+=("$BROKER")
 
 if [ "$NS3_MODE" = fake ]; then
-  "$PY" -m bridge.fake_client --name ns3 --role echo --prefix fd01::/64 --addr fd01::1 --proc-us 100 \
+  FAKE_CTRL=(); [ "${CTRL_ENABLED:-0}" = 1 ] && FAKE_CTRL=(--halow-telemetry)
+  "$PY" -m bridge.fake_client --name ns3 --role echo --prefix fd01::/64 --addr fd01::1 --proc-us 100 "${FAKE_CTRL[@]}" \
     --connect "$EP" --recv-timeout-ms 600000 --log "$RUN_DIR/ns3_fake.jsonl" > "$RUN_DIR/ns3.log" 2>&1 &
 else
   ( cd "$NS3DIR" && LD_LIBRARY_PATH="$NS3DIR/build" exec "$NS3_BIN" "${NS3_ARGS[@]}" ) > "$RUN_DIR/ns3.log" 2>&1 &

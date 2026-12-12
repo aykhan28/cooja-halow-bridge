@@ -1,0 +1,5 @@
+config,n,median_ms,p95_ms,max_ms
+default,150,133.672,396.672,721.396
+coexistence,147,134.416,456.672,952.416
+coexistence_blacklist,148,133.672,456.672,952.416
+multi_gw_10n,586,480.896,1743.896,3619.416

@@ -110,3 +110,42 @@ def test_invalid_values_are_rejected(tmp_path, override):
 def test_manual_positions_must_match_counts(tmp_path):
     with pytest.raises(gs.ConfigError):
         run(tmp_path, ROOT / "configs/default.yaml", "tsch_network.num_nodes=4")
+
+
+# --------------------------------------------------------------------------- Phase 3B
+def test_phase3b_sections_disabled_by_default_keep_phase3a_arguments(tmp_path):
+    res, out, scen = run(tmp_path, ROOT / "configs/default.yaml")
+    assert not res["ctrl"] and not res["coexistence"]
+    assert "--ctrl=1" not in (out / "ns3.args").read_text()
+    broker = (out / "broker.args").read_text()
+    assert "--coexistence" not in broker and "--ctrl-trace" not in broker
+    assert not (out / "coexistence.json").exists()
+
+
+def test_coexistence_renders_model_config_and_enables_ns3_telemetry(tmp_path):
+    res, out, _ = run(tmp_path, ROOT / "configs/default.yaml", "coexistence.enabled=true",
+                      "coexistence.mode=blacklist", "halow_network.channel_mhz=2")
+    assert res["ctrl"] and res["coexistence"]
+    assert "--ctrl=1" in (out / "ns3.args").read_text().split()
+    broker = (out / "broker.args").read_text().split()
+    assert broker[broker.index("--coexistence") + 1] == str(out.resolve() / "coexistence.json")
+    model = json.loads((out / "coexistence.json").read_text())
+    assert model["mode"] == "blacklist" and model["halow_bw_mhz"] == 2.0 and model["seed"] == 1
+    assert model["beacon_interval_us"] == 102400 and model["tsch_clients"] == ["cooja"]
+    assert "COEXISTENCE_ENABLED=1" in (out / "scenario.env").read_text()
+
+
+def test_coexistence_model_activity_does_not_need_ns3_telemetry(tmp_path):
+    res, out, _ = run(tmp_path, ROOT / "configs/default.yaml", "coexistence.enabled=true",
+                      "coexistence.halow_activity=model")
+    assert res["coexistence"] and not res["ctrl"]
+    assert "--ctrl=1" not in (out / "ns3.args").read_text()
+
+
+@pytest.mark.parametrize("override", [
+    "coexistence.mode=jam", "coexistence.per_overlap=2", "coexistence.tsch_hopping_sequence=[]",
+    "coexistence.enabled=yes_please", "coexistence.unknown=1",
+])
+def test_invalid_coexistence_values_are_rejected(tmp_path, override):
+    with pytest.raises(gs.ConfigError):
+        run(tmp_path, ROOT / "configs/default.yaml", "coexistence.enabled=true", override)

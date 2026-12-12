@@ -1,0 +1,5 @@
+config,n_packets,tsch_uplink,halow_uplink,halow_downlink,tsch_downlink,rtt_mean_ms
+default,150,44.84,4.283,61.437,57.393,167.952
+coexistence,147,48.989,4.276,61.697,59.445,174.407
+coexistence_blacklist,148,48.761,4.276,61.43,59.271,173.738
+multi_gw_10n,586,370.193,15.581,68.765,219.665,674.203

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lockstep run analysis (output of scripts/run_lockstep.sh): PDR, RTT, clock drift, energy, HaLow MAC stats.
 
-    analysis/analyze_lockstep.py <run_dir> [--compare <run_dir2>] [--pretty]
+    analysis/analyze_lockstep.py <run_dir> [--compare <run_dir2>] [--pretty] [--samples <file.json>]
 
 Inputs (all virtual-timestamped; wall clock appears only in lockstep.csv):
   cooja_events.log      COOJA t_us=.. id=.. <mote log>  /  BRIDGE t_us=.. TX|INJECT|PREFIX_REPLY|SUMMARY ..
@@ -11,11 +11,14 @@ Inputs (all virtual-timestamped; wall clock appears only in lockstep.csv):
   broker.log            last line: broker result JSON
   scenario.json         (Phase 3A) resolved scenario: mote roles/clusters and the energy model
   ns3_stats.json        (Phase 3A) per-STA MAC/PHY statistics from halow_lockstep_bridge
+  ctrl_trace.jsonl      (Phase 3B) broker CTRL routing and coexistence drop events
 
 Output: single JSON — PDR (uplink/echo), end-to-end RTT distribution, segment delays, loss classification,
 clock drift (difference between scheduled t_rx and actual injection time; window boundary equality), determinism digests,
 per-cluster PDR, per-node Energest energy and radio duty cycle (last cumulative APP ENERGEST line of each node), and the
-ghost-STA MAC/PHY statistics (TX/RX packets, retries, sleep time).
+ghost-STA MAC/PHY statistics (TX/RX packets, retries, sleep time). Phase 3B adds the coexistence model summary,
+CTRL record counts, losses attributed to Sub-1 GHz interference on the border router's TSCH hop, and
+--samples: per-packet RTT and segment latencies (JSON) for analysis/plot_results.py.
 """
 from __future__ import annotations
 
@@ -86,6 +89,7 @@ def digests(run: Path) -> dict[str, str | None]:
         "cooja_events.log": sha(run / "cooja_events.log"),
         "ns3.log(-START)": sha(run / "ns3.log", drop=lambda l: " START " in l),
         "lockstep.csv(-wall_ns)": csv_virtual,
+        **({"ctrl_trace.jsonl": sha(run / "ctrl_trace.jsonl")} if (run / "ctrl_trace.jsonl").exists() else {}),
     }
 
 
@@ -214,6 +218,17 @@ def analyze(run: Path) -> dict:
                          and len({v for v in clock["windows"].values()}) == 1
                          else None)
 
+    # ---- Phase 3B: CTRL records and coexistence drops (broker event log)
+    coex_drop = {"up": set(), "down": set()}
+    ctrl_kinds: dict[str, int] = defaultdict(int)
+    if (run / "ctrl_trace.jsonl").exists():
+        for l in (run / "ctrl_trace.jsonl").read_text().splitlines():
+            e = json.loads(l)
+            if e.get("event") == "ctrl":
+                ctrl_kinds[f"{e['src_client']}->{e['dst']}:{e['kind']}"] += 1
+            elif e.get("event") == "coexistence_drop" and (k := telemetry(e["data_hex"])):
+                coex_drop[e["direction"]].add(k)
+
     # ---- PDR / loss classification
     loss = defaultdict(list)
     complete = []
@@ -226,11 +241,11 @@ def analyze(run: Path) -> dict:
         elif key not in br_tx:
             loss["tsch_uplink_or_br"].append(key)
         elif key not in ap_rx:
-            loss["halow_uplink"].append(key)
+            loss["coexistence_tsch_uplink" if key in coex_drop["up"] else "halow_uplink"].append(key)
         elif key not in ap_tx:
             loss["ns3_echo"].append(key)
         elif key not in br_inj:
-            loss["halow_downlink"].append(key)
+            loss["coexistence_tsch_downlink" if key in coex_drop["down"] else "halow_downlink"].append(key)
         else:
             loss["tsch_downlink"].append(key)
     counted = [k for k, t in app_tx.items() if t <= sim_end_us - TAIL_US]
@@ -238,6 +253,7 @@ def analyze(run: Path) -> dict:
     for n in sorted({k[0] for k in app_tx}):
         ks = [k for k in counted if k[0] == n]
         per_node[n] = {"tx": len(ks), "uplink_at_ap": sum(k in ap_rx for k in ks), "echo_rx": sum(k in app_rx for k in ks)}
+        per_node[n]["echo_pdr"] = round(per_node[n]["echo_rx"] / len(ks), 4) if ks else None
 
     per_cluster = {}
     for c in sorted(set(cluster_of.values())):
@@ -250,6 +266,14 @@ def analyze(run: Path) -> dict:
         return dist([(b[k] - a[k]) / 1000 for k in a if k in b])
 
     rtt_sim = [(app_rx[k] - app_tx[k]) / 1000 for k in complete]
+
+    def ms(a, b, k):
+        return round((b[k] - a[k]) / 1000, 3) if k in a and k in b else None
+
+    samples = [{"node": n, "seq": q, "cluster": cluster_of.get(n), "rtt_ms": ms(app_tx, app_rx, (n, q)),
+                "tsch_uplink": ms(app_tx, br_tx, (n, q)), "halow_uplink": ms(br_tx, ap_rx, (n, q)),
+                "ns3_echo": ms(ap_rx, ap_tx, (n, q)), "halow_downlink": ms(ap_tx, br_inj, (n, q)),
+                "tsch_downlink": ms(br_inj, app_rx, (n, q))} for n, q in sorted(app_tx)]
     return {
         "run_dir": str(run),
         "params": params,
@@ -282,7 +306,10 @@ def analyze(run: Path) -> dict:
         "energy": energy(energest, (scen or {}).get("config", {}).get("energy_model", DEFAULT_ENERGY_MODEL)),
         "tsch_last": {n: tsch_state[n] for n in sorted(tsch_state)},
         "halow_stas": stas,
+        "coexistence": broker.get("coexistence"),
+        "ctrl_records": dict(sorted(ctrl_kinds.items())),
         "digests": digests(run),
+        "_samples": samples,
     }
 
 
@@ -291,12 +318,16 @@ def main() -> int:
     ap.add_argument("run_dir", type=Path)
     ap.add_argument("--compare", type=Path, help="determinism: second run directory")
     ap.add_argument("--pretty", action="store_true")
+    ap.add_argument("--samples", type=Path, help="write per-packet RTT/segment latencies (JSON) to this file")
     a = ap.parse_args()
     out = analyze(a.run_dir)
+    samples = out.pop("_samples")
+    if a.samples:
+        a.samples.write_text(json.dumps({"run_dir": str(a.run_dir), "packets": samples}) + "\n")
     if a.compare:
         other = digests(a.compare)
         out["determinism"] = {"compared_with": str(a.compare),
-                              "identical": {k: v is not None and v == other[k] for k, v in out["digests"].items()},
+                              "identical": {k: v is not None and v == other.get(k) for k, v in out["digests"].items()},
                               "other_digests": other}
         out["determinism"]["all_identical"] = all(out["determinism"]["identical"].values())
     print(json.dumps(out, indent=2 if a.pretty else None, ensure_ascii=False))

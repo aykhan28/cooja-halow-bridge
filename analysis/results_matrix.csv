@@ -1,0 +1,13 @@
+config,seed,sim_s,ok,wall_s,nodes,border_routers,stas,ctrl,coexistence,tx_counted,uplink_pdr,echo_pdr,rtt_median_ms,rtt_p95_ms,tsch_uplink_median_ms,halow_uplink_median_ms,ns3_echo_median_ms,halow_downlink_median_ms,tsch_downlink_median_ms,radio_duty_cycle_mean,radio_energy_mj_mean,drift_ms,drop_interference,blacklisted,ctrl_received,losses,run_dir
+default,1,120,1,43.0,3,1,1,0,0,53,1.0,0.8302,133.672,329.416,29.288,4.24,0.0,71.768,34.732,0.175007,1085.232,0.0,0,,0,halow_downlink=9,logs/matrix-3b/default-s1
+default,2,120,1,41.0,3,1,1,0,0,58,1.0,0.9828,147.416,457.416,27.288,4.24,0.0,61.624,36.376,0.142063,880.769,0.0,0,,0,halow_downlink=1,logs/matrix-3b/default-s2
+default,3,120,1,42.0,3,1,1,0,0,54,1.0,0.9074,122.396,236.672,32.268,4.24,0.0,62.512,28.176,0.170623,1058.037,0.0,0,,0,halow_downlink=5,logs/matrix-3b/default-s3
+coexistence,1,120,1,40.0,3,1,1,1,1,53,0.9623,0.8679,133.672,319.416,29.288,4.24,0.0,69.1,34.176,0.175007,1085.239,0.0,3,,1432,coexistence_tsch_downlink=1 coexistence_tsch_uplink=2 halow_downlink=4,logs/matrix-3b/coexistence-s1
+coexistence,2,120,1,41.0,3,1,1,1,1,58,0.9828,0.9483,170.416,476.672,27.288,4.24,0.0,61.112,37.432,0.142067,880.787,0.0,2,,1419,coexistence_tsch_downlink=1 coexistence_tsch_uplink=1 halow_downlink=1,logs/matrix-3b/coexistence-s2
+coexistence,3,120,1,57.0,3,1,1,1,1,54,0.9074,0.8519,122.396,236.672,32.268,4.24,0.0,62.712,25.376,0.170603,1057.914,0.0,5,,1391,coexistence_tsch_uplink=5 halow_downlink=3,logs/matrix-3b/coexistence-s3
+coexistence_blacklist,1,120,1,45.0,3,1,1,1,1,53,0.9623,0.8679,133.672,319.416,29.288,4.24,0.0,69.1,34.176,0.175007,1085.239,0.0,3,,1432,coexistence_tsch_downlink=1 coexistence_tsch_uplink=2 halow_downlink=4,logs/matrix-3b/coexistence_blacklist-s1
+coexistence_blacklist,2,120,1,40.0,3,1,1,1,1,58,0.9828,0.9483,170.416,476.672,27.288,4.24,0.0,61.112,37.432,0.142067,880.787,0.0,2,,1419,coexistence_tsch_downlink=1 coexistence_tsch_uplink=1 halow_downlink=1,logs/matrix-3b/coexistence_blacklist-s2
+coexistence_blacklist,3,120,1,44.0,3,1,1,1,1,54,0.9259,0.8704,122.396,236.672,32.268,4.24,0.0,62.512,26.176,0.170603,1057.914,0.0,4,20,1395,coexistence_tsch_uplink=4 halow_downlink=3,logs/matrix-3b/coexistence_blacklist-s3
+multi_gw_10n,1,120,1,53.0,10,2,2,0,0,200,1.0,0.99,350.386,1461.896,62.288,4.24,0.0,69.236,66.914,0.055784,345.5,0.0,0,,0,halow_downlink=2,logs/matrix-3b/multi_gw_10n-s1
+multi_gw_10n,2,120,1,61.0,10,2,2,0,0,191,1.0,0.9895,611.896,1857.896,166.768,4.24,0.0,71.372,64.516,0.069866,432.777,0.0,0,,0,halow_downlink=2,logs/matrix-3b/multi_gw_10n-s2
+multi_gw_10n,3,120,1,41.0,10,2,2,0,0,205,1.0,0.9707,591.896,1743.896,71.512,4.24,0.0,70.912,93.716,0.050334,311.642,0.0,0,,0,halow_downlink=6,logs/matrix-3b/multi_gw_10n-s3

@@ -38,6 +38,7 @@ Normally started by `scripts/run_lockstep.sh` with the arguments rendered from t
 | `--channelWidth`, `--beaconUs`, `--dtimPeriod` | 1 or 2 MHz (300 / 650 kbit/s MCS), beacon interval, DTIM period. |
 | `--rawGroups`, `--rawSlotUs` | AIDs 1..N are split into contiguous RAW groups, one slot per STA of a group. Slot duration is `500 + 120 * count` us; `0` fills the beacon interval minus 6 ms (Phase 1B layout). Format 1 (count < 2048, at most 7 slots per group) is used when possible, otherwise format 0 (count < 256, at most 63 slots). |
 | `--statsJson` | Per-STA JSON at the end: `tx_pkts`, `rx_pkts`, `mac_tx_drop`, `uplink_retries` / `downlink_retries` (failed data attempts of the STA and of the AP towards it), final failures, `sleep_periods`, time per PHY state (`idle`, `cca_busy`, `tx`, `rx`, `switching`, `sleep`) and `sleep_ratio`. |
+| `--ctrl` | Phase 3B cross-layer channel (default off): announces `caps: ["ctrl"]`, sends `halow_config` in the first window and `halow_tx` (AP/STA PHY TX intervals `[start_us, duration_us, node]`) in every window with HaLow transmissions to the broker, and logs received control records as `CTRL_RX`. See [`docs/cross_layer.md`](../docs/cross_layer.md). |
 
 Routing detail: the default route of the AP points to the link-local address of the first subnet's STA (as in
 Phase 2). Further subnets use an on-link global next hop (EUI-64 of the STA MAC in the AP prefix) with a PERMANENT ND

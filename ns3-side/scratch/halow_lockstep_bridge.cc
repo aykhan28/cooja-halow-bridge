@@ -16,6 +16,12 @@
  * a packet from the broker is injected by the STA serving its source address, and the AP routes each subnet
  * to that STA's link-local address. With one STA every packet uses STA 1 (Phase 2 behaviour).
  *
+ * Phase 3B: --ctrl=1 enables the cross-layer control channel (docs/cross_layer.md): HELLO announces
+ * caps:["ctrl"], the first window sends a "halow_config" CTRL record to the broker, and every window that
+ * contained HaLow transmissions sends a "halow_tx" CTRL record with the PHY TX intervals [start_us, dur_us, node]
+ * (node 0 = AP, k = STA k) that started in it. Received ADVANCE.ctrl records are logged as CTRL_RX events.
+ * Without --ctrl the client's messages and logs are identical to Phase 3A.
+ *
  *   ./build/scratch/halow_lockstep_bridge --broker=tcp://127.0.0.1:5555 --name=ns3 --prefix=fd01::/64 \
  *       --numStas=2 --subnets=fd00::/64@1,fd00:0:0:1::/64@2 --statsJson=ns3_stats.json
  */
@@ -249,6 +255,25 @@ static Mac48Address g_apMac;
 static std::vector<OutPkt> g_outbox;
 static uint64_t g_unrouted = 0;
 
+/* Phase 3B cross-layer telemetry: HaLow PHY TX intervals reported to the broker's coexistence model */
+struct TxInterval { int64_t start; int64_t dur; uint32_t node; };
+static bool g_ctrl = false;
+static std::vector<TxInterval> g_halowTx;
+
+static void
+RecordHalowTx (uint32_t node, Time start, Time duration)
+{
+  if (g_ctrl)
+    g_halowTx.push_back ({start.GetMicroSeconds (), duration.GetMicroSeconds (), node});
+}
+
+static void
+OnApPhyState (Time start, Time duration, WifiPhy::State state)
+{
+  if (state == WifiPhy::TX)
+    RecordHalowTx (0, start, duration);
+}
+
 /* Single STA: Phase 2 log format unchanged; several STAs: events carry " sta=<k>" */
 static std::string
 StaTag (size_t k)
@@ -386,6 +411,8 @@ OnPhyState (size_t k, Time start, Time duration, WifiPhy::State state)
   if (i < 0 || i >= PHY_STATES)
     return;
   g_stas[k].phyUs[i] += duration.GetMicroSeconds ();
+  if (state == WifiPhy::TX)
+    RecordHalowTx ((uint32_t) k + 1, start, duration);
   if (i == PHY_SLEEP)
     ++g_stas[k].sleeps;
   int64_t end = (start + duration).GetMicroSeconds ();
@@ -537,6 +564,7 @@ main (int argc, char *argv[])
   uint32_t rawGroups = 1;
   uint32_t rawSlotUs = 0;
   int recvTimeoutMs = 30000;
+  bool ctrl = false;
 
   CommandLine cmd;
   cmd.AddValue ("broker", "Broker ZMQ endpoint (DEALER connects)", broker);
@@ -555,6 +583,7 @@ main (int argc, char *argv[])
   cmd.AddValue ("subnets", "Cooja-side subnets and serving STA: <prefix>/<len>@<sta>[,...]", subnets);
   cmd.AddValue ("statsJson", "Per-STA MAC/PHY statistics JSON written at the end if non-empty", statsJson);
   cmd.AddValue ("recvTimeoutMs", "broker response timeout (ms)", recvTimeoutMs);
+  cmd.AddValue ("ctrl", "Enable the cross-layer CTRL channel (HaLow TX telemetry to the broker)", ctrl);
   cmd.Parse (argc, argv);
 
   NS_ABORT_MSG_IF (numStas < 1 || numStas > 63, "--numStas must be 1..63 (one TIM block)");
@@ -783,6 +812,10 @@ main (int argc, char *argv[])
     apm->TraceConnectWithoutContext ("MacTxDataFailed", MakeBoundCallback (&OnApDataFailed, false));
     apm->TraceConnectWithoutContext ("MacTxFinalDataFailed", MakeBoundCallback (&OnApDataFailed, true));
   }
+  g_ctrl = ctrl;
+  if (ctrl)
+    PhyStateOf (apDev.Get (0)->GetObject<WifiNetDevice> ())
+        ->TraceConnectWithoutContext ("State", MakeCallback (&OnApPhyState));
 
   if (!tracePrefix.empty ())
     {
@@ -814,9 +847,9 @@ main (int argc, char *argv[])
                << " raw=" << rawDesc.str () << " raw_slot_us=" << slotUs << std::endl;
 
   ZSend (sock, "{\"body\":{\"name\":\"" + JsonEscape (name) + "\",\"prefixes\":[\"" + JsonEscape (prefix)
-                   + "\"],\"proto\":2},\"type\":\"HELLO\"}");
+                   + "\"]," + (ctrl ? "\"caps\":[\"ctrl\"]," : "") + "\"proto\":2},\"type\":\"HELLO\"}");
 
-  uint64_t windows = 0, delivered = 0, sent = 0, nowMismatch = 0;
+  uint64_t windows = 0, delivered = 0, sent = 0, nowMismatch = 0, ctrlTx = 0, ctrlRx = 0;
   std::string endReason = "timeout";
   int rc = 0;
   std::string raw_;
@@ -842,6 +875,17 @@ main (int argc, char *argv[])
       int64_t until = Req (body, "until_us", Json::NUM).num;
       int64_t now = Simulator::Now ().GetMicroSeconds ();
       NS_ABORT_MSG_IF (until <= now, "ADVANCE until=" << until << " <= Now=" << now);
+
+      const Json *cl = body.Get ("ctrl");
+      if (cl && cl->type == Json::ARR)
+        for (size_t i = 0; i < cl->arr.size (); ++i)
+          {
+            const Json *kind = cl->arr[i].Get ("kind");
+            const Json *src = cl->arr[i].Get ("src_client");
+            Ev ("CTRL_RX") << " kind=" << (kind && kind->type == Json::STR ? kind->str : "?")
+                           << " src=" << (src && src->type == Json::STR ? src->str : "?") << std::endl;
+            ++ctrlRx;
+          }
 
       const Json *pk = body.Get ("pkts");
       if (pk && pk->type == Json::ARR)
@@ -875,6 +919,41 @@ main (int argc, char *argv[])
           ++sent;
         }
       g_outbox.swap (keep);
+      if (ctrl)
+        {
+          /* CTRL records belong to window [now, until): t_us = window start; sent before READY */
+          if (windows == 0)
+            {
+              std::ostringstream c;
+              c << "{\"body\":{\"data\":{\"beacon_us\":" << beaconUs << ",\"channel_mhz\":" << channelWidth
+                << ",\"dtim_period\":" << dtimPeriod << ",\"num_stas\":" << numStas << ",\"raw_groups\":"
+                << rawGroups << ",\"raw_slot_us\":" << slotUs << "},\"dst\":\"broker\",\"kind\":\"halow_config\","
+                << "\"name\":\"" << JsonEscape (name) << "\",\"t_us\":" << now << "},\"type\":\"CTRL\"}";
+              ZSend (sock, c.str ());
+              ++ctrlTx;
+            }
+          std::string iv;
+          std::vector<TxInterval> later;
+          for (size_t i = 0; i < g_halowTx.size (); ++i)
+            {
+              if (g_halowTx[i].start >= until)
+                {
+                  later.push_back (g_halowTx[i]);
+                  continue;
+                }
+              if (!iv.empty ()) iv += ",";
+              iv += "[" + std::to_string (g_halowTx[i].start) + "," + std::to_string (g_halowTx[i].dur) + ","
+                    + std::to_string (g_halowTx[i].node) + "]";
+            }
+          g_halowTx.swap (later);
+          if (!iv.empty ())
+            {
+              ZSend (sock, "{\"body\":{\"data\":{\"intervals\":[" + iv + "]},\"dst\":\"broker\",\"kind\":"
+                               "\"halow_tx\",\"name\":\"" + JsonEscape (name) + "\",\"t_us\":" + std::to_string (now)
+                               + "},\"type\":\"CTRL\"}");
+              ++ctrlTx;
+            }
+        }
       ZSend (sock, "{\"body\":{\"name\":\"" + JsonEscape (name) + "\",\"pkts\":[" + pkts + "],\"t_us\":"
                        + std::to_string (until) + "},\"type\":\"READY\"}");
       ++windows;
@@ -897,6 +976,8 @@ main (int argc, char *argv[])
                  << " sta_tx_drop=" << txDrop << " assoc_us=" << assocUs << " now_mismatch=" << nowMismatch
                  << (g_stas.size () > 1 ? " stas=" + std::to_string (g_stas.size ()) + " unrouted="
                                           + std::to_string (g_unrouted) : std::string ())
+                 << (ctrl ? " ctrl_tx=" + std::to_string (ctrlTx) + " ctrl_rx=" + std::to_string (ctrlRx)
+                          : std::string ())
                  << " bye=\"" << endReason << "\"" << std::endl;
   if (!statsJson.empty ())
     WriteStatsJson (statsJson, cfg.str ());

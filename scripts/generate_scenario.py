@@ -10,6 +10,7 @@ Writes into <run_dir>:
   broker.args     bridge.sync_broker arguments, one per line
   scenario.env    shell variables for scripts/run_lockstep.sh (SIM_S, SEED, DELTA_US, LINK_US, ...)
   scenario.json   fully resolved configuration plus derived topology (motes, clusters, hops, prefixes, STAs)
+  coexistence.json  Sub-1 GHz coexistence model configuration for the broker (only when coexistence.enabled)
 
 and contiki-side/apps/scenario-conf.h (Contiki compile-time values), rewritten only when its content changes so
 that unchanged scenarios do not trigger a firmware rebuild. One checkout therefore builds one Contiki configuration
@@ -34,6 +35,8 @@ from xml.sax.saxutils import escape
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from bridge.interference import CoexistenceConfig, CoexistenceConfigError  # noqa: E402
 SCENARIO_CONF_H = ROOT / "contiki-side" / "apps" / "scenario-conf.h"
 APPS = ROOT / "contiki-side" / "apps"
 
@@ -51,6 +54,18 @@ DEFAULTS = {
     },
     "energy_model": {"voltage_v": 3.0,
                      "current_ma": {"tx": 17.4, "listen": 18.8, "cpu": 1.8, "lpm": 0.0545, "deep_lpm": 0.0001}},
+    # Phase 3B: cross-layer CTRL channel (ns-3 HaLow TX telemetry + broker CTRL event log)
+    "cross_layer": {"enabled": False},
+    # Phase 3B: Sub-1 GHz HaLow/TSCH coexistence model (bridge/interference.py). The HaLow bandwidth and beacon
+    # interval come from halow_network; seed null = simulation.seed.
+    "coexistence": {
+        "enabled": False, "mode": "per", "seed": None, "halow_activity": "ns3",
+        "tsch_ch0_mhz": 902.2, "tsch_channel_spacing_mhz": 0.2, "tsch_channel_bw_mhz": 0.2,
+        "tsch_hopping_sequence": list(range(0, 64, 4)), "tsch_timeslot_us": 10000, "tsch_tx_offset_us": 2120,
+        "tsch_frame_us": 4256, "halow_center_mhz": 906.5, "beacon_airtime_us": 1500, "beacon_phase_us": 0,
+        "background_load": 0.0, "data_rate_kbps": 300, "preamble_us": 560, "per_overlap": 0.9, "per_base": 0.0,
+        "blacklist_threshold": 3,
+    },
 }
 
 HALOW_PREFIX = "fd01::/64"
@@ -146,6 +161,22 @@ def validate(cfg: dict) -> dict:
     d["raw_slot_us"] = 0 if rs == "auto" else us(rs, "halow_network.raw_slot_duration_ms")
     if d["raw_slot_us"] and d["raw_slot_us"] < 620:
         raise ConfigError("halow_network.raw_slot_duration_ms must be 'auto' or >= 0.62")
+    co = cfg["coexistence"]
+    for sec in ("cross_layer", "coexistence"):
+        if not isinstance(cfg[sec]["enabled"], bool):
+            raise ConfigError(f"{sec}.enabled must be true or false")
+    d["coexistence"] = None
+    if co["enabled"]:
+        model = {k: v for k, v in co.items()}
+        model["seed"] = d["seed"] if co["seed"] is None else co["seed"]
+        model.update(halow_bw_mhz=float(h["channel_mhz"]), beacon_interval_us=d["beacon_us"], tsch_clients=["cooja"])
+        try:
+            CoexistenceConfig.from_dict(model)
+        except (CoexistenceConfigError, TypeError) as e:
+            raise ConfigError(str(e)) from e
+        d["coexistence"] = model
+    # ns-3 telemetry is needed when the coexistence model takes HaLow activity from ns-3
+    d["ctrl"] = bool(cfg["cross_layer"]["enabled"] or (co["enabled"] and co["halow_activity"] == "ns3"))
     return d
 
 
@@ -356,15 +387,23 @@ def generate(config: Path, out: Path, broker: str, overrides: list[str], recv_ti
                 f"--numStas={n_sta}", f"--channelWidth={h['channel_mhz']}", f"--beaconUs={d['beacon_us']}",
                 f"--dtimPeriod={h['dtim_period']}", f"--rawGroups={h['raw_groups']}", f"--rawSlotUs={d['raw_slot_us']}",
                 f"--distance={float(h['distance_m'])}", f"--subnets={subnets}", f"--RngRun={d['ns3_rng_run']}"]
+    if d["ctrl"]:
+        ns3_args.append("--ctrl=1")
     (out / "ns3.args").write_text("\n".join(ns3_args) + "\n")
     broker_args = ["--bind", broker, "--clients", "cooja", "ns3", "--window-us", str(d["delta_us"]),
                    "--link-delay-us", str(d["link_us"]), "--end-us", str(d["sim_s"] * 1_000_000),
                    "--trace", str(out / "lockstep_trace.jsonl"), "--csv", str(out / "lockstep.csv"),
                    "--hello-timeout-ms", str(recv_timeout_ms), "--recv-timeout-ms", "120000"]
+    if d["ctrl"] or d["coexistence"]:
+        broker_args += ["--ctrl-trace", str(out / "ctrl_trace.jsonl")]
+    if d["coexistence"]:
+        (out / "coexistence.json").write_text(json.dumps(d["coexistence"], indent=2) + "\n")
+        broker_args += ["--coexistence", str(out / "coexistence.json")]
     (out / "broker.args").write_text("\n".join(broker_args) + "\n")
     (out / "scenario.env").write_text(
         f"SIM_S={d['sim_s']}\nSEED={d['seed']}\nDELTA_US={d['delta_us']}\nLINK_US={d['link_us']}\n"
-        f"NS3_RNG_RUN={d['ns3_rng_run']}\nNUM_BRS={b}\nNUM_NODES={t['num_nodes']}\nNUM_STAS={n_sta}\n")
+        f"NS3_RNG_RUN={d['ns3_rng_run']}\nNUM_BRS={b}\nNUM_NODES={t['num_nodes']}\nNUM_STAS={n_sta}\n"
+        f"CTRL_ENABLED={int(d['ctrl'])}\nCOEXISTENCE_ENABLED={int(bool(d['coexistence']))}\n")
     resolved = {"config_file": str(config), "config": cfg, "derived": {**d, "subnets": subnets,
                                                                        "halow_prefix": HALOW_PREFIX, "motes": motes}}
     (out / "scenario.json").write_text(json.dumps(resolved, indent=2) + "\n")
@@ -375,6 +414,7 @@ def generate(config: Path, out: Path, broker: str, overrides: list[str], recv_ti
         conf_h.write_text(conf_text)
     return {"run_dir": str(out), "motes": len(motes), "border_routers": b, "nodes": t["num_nodes"],
             "stas": n_sta, "subnets": subnets, "max_hops": max(m["hops"] for m in motes),
+            "ctrl": d["ctrl"], "coexistence": bool(d["coexistence"]),
             "contiki_conf_changed": changed, **{k: d[k] for k in ("sim_s", "delta_us", "link_us", "seed")}}
 
 

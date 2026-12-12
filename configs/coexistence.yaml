@@ -1,0 +1,42 @@
+# cooja-halow-bridge scenario: Sub-1 GHz HaLow/TSCH coexistence (Phase 3B).
+# The default.yaml network (1 border router, 3 TSCH nodes, 1 HaLow STA) with the coexistence model enabled:
+# TSCH hops over 16 channels of the 915 MHz band (802.15.4g, 200 kHz spacing), two of which overlap the 1 MHz HaLow
+# channel at 906.5 MHz. HaLow activity is the real AP/STA PHY TX timeline reported by ns-3 over the CTRL channel,
+# plus 30 % background load from neighbouring HaLow BSSs. Unspecified keys take the defaults of default.yaml.
+
+simulation:
+  duration_s: 60
+  delta_ms: 1.0
+  link_delay_ms: 1.0
+  seed: 1
+
+tsch_network:
+  num_nodes: 3
+  num_border_routers: 1
+  topology: manual
+  positions:
+    border_routers: [[0, 0]]
+    nodes: [[30, 0], [0, 30], [60, 0]]
+  slotframe_length: 3
+  traffic_interval_s: 5
+  payload_bytes: 24
+  telemetry_interval_s: 10
+
+halow_network:
+  num_stas: 1
+  channel_mhz: 1
+  beacon_interval_ms: 102.4
+
+cross_layer:
+  enabled: true
+
+coexistence:
+  enabled: true
+  mode: per                 # per: packet error only | blacklist: drop overlapping channels after repeated hits
+  halow_activity: ns3       # ns3: PHY TX telemetry over CTRL | model: beacon schedule + packet airtime
+  halow_center_mhz: 906.5
+  tsch_hopping_sequence: [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60]
+  background_load: 0.3
+  per_overlap: 0.9
+  per_base: 0.0
+  blacklist_threshold: 3
