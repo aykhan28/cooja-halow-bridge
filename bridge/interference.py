@@ -22,6 +22,13 @@ HaLow activity comes from
 In blacklist mode, a channel whose overlap count reaches blacklist_threshold is removed from the hopping sequence
 at the next window boundary, and a `channel_blacklist` CTRL record is sent to the TSCH client(s).
 
+Closed loop (Phase 3C, closed_loop: true): the TSCH side reports what it actually runs. `tsch_hopping` records from
+the Cooja border router carry the live hopping sequence (IEEE 802.15.4 radio channels, mapped back to model channels
+through tsch_radio_channels) and the TSCH network time; `br_status` records refresh the network time. The model then
+takes the channel of a hop from the sequence in force at that time and the ASN from the reported network time,
+instead of from its own blacklist decisions and t // timeslot. Blacklist decisions are still made here, but they only
+take effect once the border router has applied them.
+
 Determinism: every random draw is a hash of (seed, packet identity), so results do not depend on processing
 order, wall clock or Python hash randomization; state changes (blacklist) are committed only at window boundaries.
 This is a bridge-level abstraction of the border router's TSCH hop, not a replacement for Cooja's radio medium.
@@ -69,6 +76,9 @@ class CoexistenceConfig:
     per_overlap: float = 0.9
     per_base: float = 0.0
     blacklist_threshold: int = 3
+    # Phase 3C closed loop: follow the hopping sequence / network time reported by the TSCH border router
+    closed_loop: bool = False
+    tsch_radio_channels: tuple[int, ...] = ()   # radio channel of each tsch_hopping_sequence entry (same order)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any] | None) -> "CoexistenceConfig":
@@ -77,7 +87,7 @@ class CoexistenceConfig:
         unknown = sorted(set(d) - known)
         if unknown:
             raise CoexistenceConfigError(f"unknown coexistence keys: {unknown}")
-        for k in ("tsch_clients", "tsch_hopping_sequence"):
+        for k in ("tsch_clients", "tsch_hopping_sequence", "tsch_radio_channels"):
             if k in d:
                 d[k] = tuple(d[k])
         cfg = cls(**d)
@@ -108,6 +118,24 @@ class CoexistenceConfig:
         chk(isinstance(self.blacklist_threshold, int) and self.blacklist_threshold >= 1,
             "coexistence.blacklist_threshold must be an integer >= 1")
         chk(len(self.tsch_clients) > 0, "coexistence.tsch_clients must not be empty")
+        chk(isinstance(self.closed_loop, bool), "coexistence.closed_loop must be true or false")
+        if self.tsch_radio_channels:
+            chk(len(self.tsch_radio_channels) == len(self.tsch_hopping_sequence)
+                and all(isinstance(c, int) and 0 <= c <= 255 for c in self.tsch_radio_channels)
+                and len(set(self.tsch_radio_channels)) == len(self.tsch_radio_channels)
+                and len(set(self.tsch_hopping_sequence)) == len(self.tsch_hopping_sequence),
+                "coexistence.tsch_radio_channels must map each (distinct) tsch_hopping_sequence entry to a distinct "
+                "radio channel 0..255")
+        chk(not self.closed_loop or bool(self.tsch_radio_channels),
+            "coexistence.closed_loop needs tsch_radio_channels")
+
+    def to_radio(self, channels) -> list[int]:
+        m = dict(zip(self.tsch_hopping_sequence, self.tsch_radio_channels))
+        return [m[c] for c in channels if c in m]
+
+    def from_radio(self, radio) -> list[int]:
+        m = dict(zip(self.tsch_radio_channels, self.tsch_hopping_sequence))
+        return [m[int(c)] for c in radio if int(c) in m]
 
     def channel_mhz(self, ch: int) -> float:
         return self.tsch_ch0_mhz + ch * self.tsch_channel_spacing_mhz
@@ -147,6 +175,12 @@ class CoexistenceModel:
     _telemetry_intervals: int = 0
     _telemetry_seen: bool = False
     _events: list[dict[str, Any]] = field(default_factory=list)
+    # closed loop: [(t_from_us, model channels)] reported by the TSCH side, and (t_us, net_us) of the latest report
+    _reported: list[tuple[int, list[int]]] = field(default_factory=list)
+    _net_ref: tuple[int, int] | None = None
+    _net_br: int | None = None
+    _tsch_reports: int = 0
+    _applied: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.beacon_interval_us = self.cfg.beacon_interval_us
@@ -202,25 +236,40 @@ class CoexistenceModel:
         return any(True for _ in self._background(a, b))
 
     # ---- TSCH mapping ----
-    def hopping_sequence(self) -> list[int]:
+    def decided_sequence(self) -> list[int]:
+        """Hopping sequence after the model's own blacklist decisions."""
         seq = [c for c in self.cfg.tsch_hopping_sequence if c not in self.blacklisted]
         return seq or list(self.cfg.tsch_hopping_sequence)
+
+    def hopping_sequence(self, t_us: int | None = None) -> list[int]:
+        """Sequence in force at t_us: the TSCH-reported one in closed loop, the decided one otherwise."""
+        if not self.cfg.closed_loop:
+            return self.decided_sequence()
+        seq = list(self.cfg.tsch_hopping_sequence)
+        for t_from, s in self._reported:
+            if t_us is not None and t_from > t_us:
+                break
+            seq = s
+        return seq
 
     def tsch_frame(self, t_us: int, direction: str) -> tuple[int, int, int]:
         """(asn, frame_start_us, frame_end_us) of the border router's TSCH hop adjacent to bridge time t_us."""
         ts, off, fr = self.cfg.tsch_timeslot_us, self.cfg.tsch_tx_offset_us, self.cfg.tsch_frame_us
+        # TSCH network time = bridge time + shift (closed loop: from the border router's reports, else 0)
+        shift = self._net_ref[1] - self._net_ref[0] if self.cfg.closed_loop and self._net_ref else 0
+        t = t_us + shift
         if direction == "down":   # BR forwards in the first slot starting at or after t_us
-            asn = -(-t_us // ts)
+            asn = -(-t // ts)
         else:                     # the frame was received completely before t_us
-            asn = max(0, (t_us - off - fr) // ts)
-        start = asn * ts + off
+            asn = max(0, (t - off - fr) // ts)
+        start = asn * ts + off - shift
         return asn, start, start + fr
 
     # ---- per packet ----
     def check(self, direction: str, t_us: int, key: str, nbytes: int = 0) -> bool:
         """Return True if the packet is lost on its TSCH hop. direction: "up" (TSCH -> bridge) | "down"."""
         asn, fs, fe = self.tsch_frame(t_us, direction)
-        seq = self.hopping_sequence()
+        seq = self.hopping_sequence(t_us)
         ch = seq[asn % len(seq)]
         overlap = ch in self.overlapping and self.busy(fs, fe)
         per = float(self.cfg.per_overlap if overlap else self.cfg.per_base)
@@ -257,10 +306,31 @@ class CoexistenceModel:
         elif kind == "halow_config":
             if int(data.get("beacon_us", 0)) > 0:
                 self.beacon_interval_us = int(data["beacon_us"])
+        elif kind in ("tsch_hopping", "br_status"):
+            self._on_tsch_report(record, data)
         else:
             return False
         self._ctrl_consumed += 1
         return True
+
+    def _on_tsch_report(self, record: dict[str, Any], data: dict[str, Any]) -> None:
+        """Live TSCH state from a border router (closed loop). Only the first reporting BR sets the time base."""
+        self._tsch_reports += 1
+        if not self.cfg.closed_loop:
+            return
+        br = int(data.get("br", 0))
+        if self._net_br is None:
+            self._net_br = br
+        if br != self._net_br:
+            return
+        t = int(record.get("t_us", 0))
+        if data.get("net_us") is not None:
+            self._net_ref = (t, int(data["net_us"]))
+        if record.get("kind") == "tsch_hopping" and data.get("sequence"):
+            seq = self.cfg.from_radio(data["sequence"])
+            if seq and (not self._reported or self._reported[-1][1] != seq):
+                self._reported.append((t, seq))
+                self._applied.append({"t_us": t, "sequence": seq, "version": data.get("version")})
 
     def telemetry_until(self, until_us: int) -> None:
         """All HaLow TX intervals starting before until_us have been reported (called after the window's CTRL)."""
@@ -279,8 +349,11 @@ class CoexistenceModel:
             self.blacklisted |= self._pending_blacklist
             self._pending_blacklist.clear()
             self._events.append({"t_us": until_us, "blacklisted": new})
-            out.append(("channel_blacklist", {"t_us": until_us, "channels": new,
-                                              "hopping_sequence": self.hopping_sequence()}))
+            rec: dict[str, Any] = {"t_us": until_us, "channels": new, "hopping_sequence": self.decided_sequence()}
+            if self.cfg.tsch_radio_channels:
+                rec["radio_channels"] = self.cfg.to_radio(new)
+                rec["radio_hopping_sequence"] = self.cfg.to_radio(self.decided_sequence())
+            out.append(("channel_blacklist", rec))
         return out
 
     def summary(self) -> dict[str, Any]:
@@ -290,4 +363,6 @@ class CoexistenceModel:
             "ctrl_consumed": self._ctrl_consumed, "telemetry_intervals": self._telemetry_intervals,
             "blacklisted": sorted(self.blacklisted), "blacklist_events": list(self._events),
             "per_channel": {str(c): vars(s) for c, s in sorted(self._stats.items())},
+            **({"closed_loop": True, "tsch_reports": self._tsch_reports, "applied": list(self._applied)}
+               if self.cfg.closed_loop else {}),
         }

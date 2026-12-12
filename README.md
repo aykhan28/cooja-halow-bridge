@@ -10,8 +10,11 @@ given seed.
 > Status: research prototype. v0.1.0: one border router, three TSCH nodes, one 802.11ah AP and one STA.
 > Phase 3A: scenarios from YAML, 1–8 border routers with separate IPv6 prefixes, 1–63 ghost STAs in RAW groups,
 > and per-node Energest / per-STA MAC telemetry.
-> Phase 3B (main): a deterministic cross-layer control channel (`CTRL`), an optional Sub-1 GHz HaLow/TSCH
+> Phase 3B: a deterministic cross-layer control channel (`CTRL`), an optional Sub-1 GHz HaLow/TSCH
 > coexistence model driven by ns-3's real HaLow TX timeline, and an experiment-matrix and plotting pipeline.
+> Phase 3C (main): the control loop is closed inside Cooja — the border router applies interference-aware channel
+> blacklists to the live TSCH hopping sequence and TSCH senders align their uplink to the HaLow RAW phase — and every
+> run builds its firmware in a private directory.
 
 ## Features
 
@@ -23,8 +26,10 @@ given seed.
 | Telemetry (3A) | per-node Energest radio duty cycle and energy, TSCH/RPL state, per-STA HaLow MAC/PHY statistics |
 | Cross-layer control API (3B) | `CTRL` records between simulators and broker (HaLow TX timeline, beacon/RAW configuration, traffic periods, channel blacklists), routed deterministically at window boundaries; legacy clients unaffected |
 | Sub-1 GHz coexistence (3B) | HaLow vs. 802.15.4g TSCH spectral/temporal overlap on the border router's hop, seeded PER, optional channel-blacklist feedback |
+| Closed loop in Cooja (3C) | Cooja plugin with `caps:["ctrl"]`: channel blacklists become a cluster-wide, ASN-synchronized TSCH hopping-sequence switch; border-router telemetry (`tsch_hopping`, `br_status`) feeds the coexistence model; optional HaLow beacon/RAW phase alignment of TSCH uplink (`cross_layer_sync`) |
+| Per-run build isolation (3C) | `<run_dir>/firmware/`: private copy of the Contiki apps and its `scenario-conf.h`; runs with different compile-time values never overwrite each other |
 | Benchmarks and figures (3B) | `run_matrix.py` (scenarios × seeds → CSV) and `plot_results.py` (segment latency, RTT CDF, per-node duty cycle and PDR as PDF/PNG) |
-| CI | GitHub Actions: pyflakes, pytest (broker, protocol, CTRL, coexistence, generator, analysis), generator and shell checks |
+| CI | GitHub Actions: pyflakes, pytest (broker, protocol, CTRL, coexistence, closed loop, generator, analysis), generator and shell checks |
 
 ## Architecture
 
@@ -143,6 +148,35 @@ with two STAs sharing the beacon interval as RAW slots; the HaLow downlink takes
 the AP buffers each echo for the dozing STA until it wakes up again. Node 4 of the baseline (two hops) has the highest duty
 cycle because it keeps listening until it joins RPL.
 
+### Closed loop in Cooja (Phase 3C)
+
+Matrix: three scenarios × seeds 1–3, 120 s virtual time each, Δ = L = 1 ms (`configs/closed_loop_*.yaml`, summary in
+[`analysis/results_closed_loop.csv`](analysis/results_closed_loop.csv)): six TSCH nodes sending every 2 s over eight
+radio channels, two of which overlap the HaLow channel, 50 % background HaLow load, two STAs in RAW slots.
+
+| Mean over 3 seeds | Baseline | (a) Blacklisting | (b) RAW phase sync |
+|---|---|---|---|
+| Echo PDR | 71.8 % | **95.1 %** | 68.5 % |
+| Coexistence drops per run | 77.3 | **6.0** | 86.3 |
+| HaLow latency (uplink + downlink), mean | 113.6 ms | 112.6 ms | **104.0 ms** |
+| HaLow uplink / downlink, median | 8.8 / 104.6 ms | 6.6 / 98.8 ms | **4.2 / 90.6 ms** |
+| TSCH uplink, median | 47.9 ms | 66.2 ms | 59.3 ms |
+| RTT mean (pooled p95) | 412 ms (1249) | 613 ms (2758) | 397 ms (1050) |
+| Clock drift | 0.0 ms | 0.0 ms | 0.0 ms |
+
+![Closed-loop comparison: blacklisting and RAW phase alignment, off vs. on](docs/figures/closed_loop_fig_closed_loop.png)
+
+* Blacklisting removes both overlapping channels in every seed (two cluster-wide switches, each applied by all motes
+  at the same ASN) and cuts coexistence losses by 92 %. More delivered packets also means more queued ones: seed 2,
+  whose network forms late, has a mean RTT of 1082 ms against 334/424 ms for the other seeds.
+* RAW phase alignment makes TSCH uplink reach the bridge late inside its STA's RAW slot: the HaLow uplink median
+  halves and the echo leaves the AP earlier, at the price of a hold on the TSCH side (mean 44 ms; TSCH uplink median +11 ms). Because it also aligns
+  the border router's hop with HaLow airtime, it raises coexistence losses when overlapping channels are still in
+  use, so it pays off together with blacklisting or with separated bands.
+* Reruns are byte-identical (including `ctrl_trace.jsonl`); with Phase 3C features off a run is byte-identical to
+  Phase 3B. Details, the control-frame format and the timing design are in
+  [`docs/cross_layer.md`](docs/cross_layer.md#5-phase-3c-closed-loop-inside-cooja).
+
 ### Δ sweep (Phase 2.5)
 
 `L = Δ`, seeds 1, 2, 3, 60 s virtual each (`analysis/sweep_delta.py`, per-run data in
@@ -196,12 +230,21 @@ scripts/run_lockstep.sh "" logs/run-b
 .venv/bin/python analysis/analyze_lockstep.py logs/run-a --compare logs/run-b --pretty
 CONFIG=configs/multi_gw_10n.yaml scripts/run_lockstep.sh "" logs/run-multi
 CONFIG=configs/coexistence.yaml scripts/run_lockstep.sh "" logs/run-coex        # Phase 3B coexistence model
+CONFIG=configs/closed_loop_blacklist.yaml scripts/run_lockstep.sh "" logs/run-bl  # Phase 3C closed loop
 
 # 5. Experiment matrix and figures (Phase 3B)
 .venv/bin/python analysis/run_matrix.py configs/default.yaml configs/coexistence.yaml \
     configs/coexistence_blacklist.yaml configs/multi_gw_10n.yaml --seeds 1 2 3 --duration-s 120 \
     --out logs/matrix-3b --csv analysis/results_matrix.csv
 .venv/bin/python analysis/plot_results.py analysis/results_matrix.csv --out docs/figures
+
+# 6. Phase 3C comparisons (closed-loop baseline vs. blacklisting vs. RAW phase alignment)
+.venv/bin/python analysis/run_matrix.py configs/closed_loop_baseline.yaml configs/closed_loop_blacklist.yaml \
+    configs/closed_loop_sync.yaml --seeds 1 2 3 --duration-s 120 --out logs/matrix-3c \
+    --csv analysis/results_closed_loop.csv --port 5620
+.venv/bin/python analysis/plot_results.py analysis/results_closed_loop.csv --out docs/figures --prefix closed_loop_ \
+    --labels closed_loop_baseline=Baseline closed_loop_blacklist=Blacklisting closed_loop_sync="RAW phase sync" \
+    --compare "closed_loop_baseline:closed_loop_blacklist=(a) Blacklist" "closed_loop_baseline:closed_loop_sync=(b) RAW sync"
 ```
 
 `scripts/run_lockstep.sh [sim_s] [run_dir]` options (environment): `CONFIG` (YAML scenario, default
@@ -212,16 +255,17 @@ The Phase 1B real-time pipeline is still available as `scripts/run_all.sh` (requ
 ## Scenario configuration
 
 One YAML file describes a run; `scripts/generate_scenario.py` renders it into the Cooja `.csc`, the ns-3 and broker
-arguments, a resolved `scenario.json`, and the Contiki compile-time header `contiki-side/apps/scenario-conf.h`.
+arguments, a resolved `scenario.json`, and a run-private firmware directory `<run_dir>/firmware/` (a copy of
+`contiki-side/apps` with the Contiki compile-time header `scenario-conf.h`).
 `scripts/run_lockstep.sh` calls it for every run, so no `.csc` or C++ constant is edited by hand.
 
 | Section | Keys |
 |---|---|
 | `simulation` | `duration_s`, `delta_ms`, `link_delay_ms` (Δ ≤ L enforced), `seed` (Cooja), `ns3_rng_run` |
-| `tsch_network` | `num_nodes`, `num_border_routers`, `topology` (`star`, `grid`, `random_disk`, `manual` + `positions`), `tx_range_m`, `interference_range_m`, `star_radius_m`, `grid_spacing_m`, `disk_radius_m`, `topology_seed`, `slotframe_length`, `traffic_interval_s`, `payload_bytes`, `telemetry_interval_s` |
+| `tsch_network` | `num_nodes`, `num_border_routers`, `topology` (`star`, `grid`, `random_disk`, `manual` + `positions`), `tx_range_m`, `interference_range_m`, `star_radius_m`, `grid_spacing_m`, `disk_radius_m`, `topology_seed`, `slotframe_length`, `traffic_interval_s`, `payload_bytes`, `telemetry_interval_s`, `hopping_sequence` (3C: IEEE 802.15.4 channels, null = channel 20), `eb_period_s` (3C) |
 | `halow_network` | `num_stas`, `channel_mhz` (1, 2), `beacon_interval_ms`, `dtim_period`, `raw_groups`, `raw_slot_duration_ms` (`auto` or ms), `distance_m` |
 | `energy_model` | `voltage_v`, `current_ma` (`tx`, `listen`, `cpu`, `lpm`, `deep_lpm`) for the analysis |
-| `cross_layer` (3B) | `enabled`: ns-3 HaLow TX telemetry over `CTRL` and the broker's `ctrl_trace.jsonl` |
+| `cross_layer` (3B/3C) | `enabled`: ns-3 HaLow TX telemetry over `CTRL` and the broker's `ctrl_trace.jsonl`; 3C: `cooja_ctrl`, `tsch_blacklist`, `cross_layer_sync`, `hop_switch_lead_ms`, `sync_guard_us`, `sync_window_us`, `sync_max_wait_ms` ([details](docs/cross_layer.md#5-phase-3c-closed-loop-inside-cooja)) |
 | `coexistence` (3B) | `enabled`, `mode` (`per`, `blacklist`), `seed`, `halow_activity` (`ns3`, `model`), `halow_center_mhz`, `tsch_ch0_mhz`, `tsch_channel_spacing_mhz`, `tsch_channel_bw_mhz`, `tsch_hopping_sequence`, `tsch_timeslot_us`, `tsch_tx_offset_us`, `tsch_frame_us`, `beacon_airtime_us`, `beacon_phase_us`, `background_load`, `data_rate_kbps`, `preamble_us`, `per_overlap`, `per_base`, `blacklist_threshold` ([details](docs/cross_layer.md)) |
 
 Border routers are motes 1..B and senders B+1..B+N. Senders are split into B contiguous clusters, each laid out
@@ -236,20 +280,21 @@ without running it:
     --set tsch_network.topology=random_disk --set tsch_network.num_nodes=25
 ```
 
-The generated header lives in the source tree and is rewritten only when a compile-time value changes, which keeps
-firmware rebuilds to scenario changes; run scenarios with different compile-time values sequentially, not in parallel.
+Each run compiles its firmware from `<run_dir>/firmware/`, so scenarios with different compile-time values can run
+back to back or in parallel (with different `PORT`s) without touching each other or the shared source tree; the
+header is rewritten only when a value changes, so regenerating into the same run directory does not force a rebuild.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `configs/` | YAML scenarios: `default.yaml` (v0.1.0 baseline), `multi_gw_10n.yaml` (2 BR, 10 nodes, 2 STA), `coexistence.yaml` / `coexistence_blacklist.yaml` (Phase 3B) |
-| `bridge/` | `sync_broker.py` (lockstep broker, protocol v2 + `CTRL`), `protocol.py`, `interference.py` (Sub-1 GHz coexistence model), `fake_client.py` (discrete-event fake simulator), `tap_router.py` (Phase 1B host routing) |
+| `configs/` | YAML scenarios: `default.yaml` (v0.1.0 baseline), `multi_gw_10n.yaml` (2 BR, 10 nodes, 2 STA), `coexistence.yaml` / `coexistence_blacklist.yaml` (Phase 3B), `closed_loop_{baseline,blacklist,sync}.yaml` (Phase 3C) |
+| `bridge/` | `sync_broker.py` (lockstep broker, protocol v2 + `CTRL`), `protocol.py`, `interference.py` (Sub-1 GHz coexistence model, closed-loop mode), `closed_loop.py` (HaLow beacon/RAW phase aligner), `fake_client.py` (discrete-event fake simulator), `tap_router.py` (Phase 1B host routing) |
 | `contiki-side/` | Contiki-NG applications, Cooja scenarios and the Java lockstep plugin ([README](contiki-side/README.md)) |
 | `ns3-side/` | ns-3 scenarios (`halow_lockstep_bridge.cc`, `halow_tap_bridge.cc`), fork patch and build shims ([README](ns3-side/README.md)) |
 | `scripts/` | scenario generator (`generate_scenario.py`), build, dependency and run orchestration scripts |
 | `analysis/` | run analyzers, Δ sweep, experiment matrix, figure generator and committed results ([README](analysis/README.md)) |
-| `tests/` | pytest suite for the broker, protocol, control channel, coexistence model, scenario generator and analysis pipeline |
+| `tests/` | pytest suite for the broker, protocol, control channel, coexistence model, closed loop, scenario generator and analysis pipeline |
 | `docs/` | architecture, lockstep design, cross-layer/coexistence design ([`cross_layer.md`](docs/cross_layer.md)), measurement findings and `figures/` |
 | `.github/workflows/` | CI (`ci.yml`) |
 

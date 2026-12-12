@@ -1,0 +1,49 @@
+# cooja-halow-bridge scenario: Phase 3C closed-loop baseline under heavy HaLow load.
+# 6 TSCH nodes (1 border router) hop over 8 channels in Cooja; entry i of tsch_network.hopping_sequence (IEEE
+# 802.15.4 channel) is entry i of coexistence.tsch_hopping_sequence (915 MHz band channel index), so channels 14
+# and 15 of the Cooja network are the two that overlap the 1 MHz HaLow channel at 906.5 MHz. The border router
+# reports its live hopping sequence and TSCH network time to the bridge (cross_layer.cooja_ctrl), so the
+# coexistence model follows the TSCH slots Cooja actually runs. HaLow load: the AP/STA PHY timeline from ns-3,
+# 50 % background load from neighbouring BSSs, and a 2-STA RAW layout in which the bridge STA owns the second
+# half of each beacon interval. No feedback: interference-aware blacklisting and RAW phase alignment are off.
+
+simulation:
+  duration_s: 120
+  delta_ms: 1.0
+  link_delay_ms: 1.0
+  seed: 1
+
+tsch_network:
+  num_nodes: 6
+  num_border_routers: 1
+  topology: star
+  star_radius_m: 30
+  slotframe_length: 3
+  traffic_interval_s: 2
+  payload_bytes: 24
+  telemetry_interval_s: 10
+  hopping_sequence: [11, 12, 13, 14, 15, 16, 17, 18]
+  eb_period_s: 1
+
+halow_network:
+  num_stas: 2
+  channel_mhz: 1
+  beacon_interval_ms: 102.4
+  dtim_period: 1
+  raw_groups: 1
+  raw_slot_duration_ms: auto
+
+cross_layer:
+  enabled: true
+  cooja_ctrl: true
+
+coexistence:
+  enabled: true
+  mode: per
+  halow_activity: ns3
+  halow_center_mhz: 906.5
+  tsch_hopping_sequence: [0, 8, 16, 20, 24, 32, 40, 48]
+  background_load: 0.5
+  per_overlap: 0.9
+  per_base: 0.0
+  blacklist_threshold: 3

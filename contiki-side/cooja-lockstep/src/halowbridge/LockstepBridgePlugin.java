@@ -42,6 +42,18 @@ import org.zeromq.ZMQ;
  * comma-separated lists of equal length; BR i answers '?P' with prefix i, every prefix is announced in
  * HELLO, and a delivery is injected into the BR whose prefix matches the IPv6 destination (longest match).
  * With more than one BR, the TX/INJECT/PREFIX_REPLY event lines carry a trailing {@code br=<mote id>}.
+ *
+ * <p>Phase 3C (plugin_config {@code ctrl=true}): the plugin announces {@code caps:["ctrl"]} in HELLO and closes
+ * the cross-layer loop inside Cooja (docs/cross_layer.md §5):
+ * <ul>
+ *   <li>ADVANCE.ctrl records are turned into bridge control frames on the BR serial lines: a
+ *       {@code channel_blacklist} record (only with {@code apply_blacklist=true}) becomes "#HBH" (new TSCH hopping
+ *       sequence, switch at least {@code hop_lead_ms} ahead) and a {@code raw_phase} record becomes "#HBS" (HaLow
+ *       beacon interval and delay to the next uplink target instant of the BR's STA). The latest state is cached
+ *       and re-sent when a BR asks for it with "#HB?".</li>
+ *   <li>"#HBJ" telemetry frames from a BR ({@code tsch_hopping}, {@code br_status}) become CTRL messages to the
+ *       broker, stamped with the virtual time of the frame and sent before READY of their window.</li>
+ * </ul>
  */
 @ClassDescription("HaLow lockstep bridge")
 @PluginType(PluginType.PType.SIM_CONTROL_PLUGIN)
@@ -55,6 +67,9 @@ public class LockstepBridgePlugin implements Plugin {
   private String brMoteIds = "1";
   private String eventsLog = "";
   private int recvTimeoutMs = 30000;
+  private boolean ctrl;
+  private boolean applyBlacklist;
+  private int hopLeadMs = 3000;
 
   private ZContext ctx;
   private ZMQ.Socket sock;
@@ -99,6 +114,15 @@ public class LockstepBridgePlugin implements Plugin {
   private record Pending(long tUs, byte[] data) {}
 
   private final List<Pending> outbox = new ArrayList<>();
+
+  /** Phase 3C: BR telemetry waiting for the next READY, and the cached control state. */
+  private record CtrlOut(long tUs, String kind, String dataJson, int brId) {}
+
+  private final List<CtrlOut> ctrlOutbox = new ArrayList<>();
+  private int hopVersion, phaseVersion;
+  private byte[] hopSeq;
+  private Map<String, Object> phase;
+  private long ctrlTx, ctrlRx, ctrlFrames, ctrlErrors;
   private boolean helloSent;
   private long windows, sent, injected, prefixReplies, textFrames, configFrames, deferred, unroutable;
 
@@ -135,6 +159,9 @@ public class LockstepBridgePlugin implements Plugin {
         case "br_mote_id" -> brMoteIds = v;
         case "events_log" -> eventsLog = v;
         case "recv_timeout_ms" -> recvTimeoutMs = Integer.parseInt(v);
+        case "ctrl" -> ctrl = Boolean.parseBoolean(v);
+        case "apply_blacklist" -> applyBlacklist = Boolean.parseBoolean(v);
+        case "hop_lead_ms" -> hopLeadMs = Integer.parseInt(v);
         default -> logger.warn("Unknown configuration key: {}", e.getName());
       }
     }
@@ -150,6 +177,11 @@ public class LockstepBridgePlugin implements Plugin {
     l.add(new Element("br_mote_id").setText(brMoteIds));
     l.add(new Element("events_log").setText(eventsLog));
     l.add(new Element("recv_timeout_ms").setText(String.valueOf(recvTimeoutMs)));
+    if (ctrl) {
+      l.add(new Element("ctrl").setText("true"));
+      l.add(new Element("apply_blacklist").setText(String.valueOf(applyBlacklist)));
+      l.add(new Element("hop_lead_ms").setText(String.valueOf(hopLeadMs)));
+    }
     return l;
   }
 
@@ -187,7 +219,8 @@ public class LockstepBridgePlugin implements Plugin {
     sock.setLinger(0);
     sock.setReceiveTimeOut(recvTimeoutMs);
     sock.connect(broker);
-    logger.info("Lockstep: broker={} name={} prefix={} br={}", broker, name, prefix, brMoteIds);
+    logger.info("Lockstep: broker={} name={} prefix={} br={} ctrl={} apply_blacklist={}", broker, name, prefix,
+            brMoteIds, ctrl, applyBlacklist);
     // First barrier at t=0 (must be scheduled on the simulation thread): HELLO + first ADVANCE
     sim.invokeSimulationThread(() -> sim.scheduleEvent(barrier, sim.getSimulationTime()));
   }
@@ -217,8 +250,99 @@ public class LockstepBridgePlugin implements Plugin {
         outbox.add(new Pending(now, f));
         line("BRIDGE t_us=" + now + " TX " + describe(f) + brTag(br));
       }
+      case BRIDGE_CTRL -> onCtrlFrame(br, f, now);
       case CONFIG -> configFrames++;
       case DEBUG, TEXT -> textFrames++;
+    }
+  }
+
+  // ------------------------------------------------------------------ Phase 3C control frames
+  private void onCtrlFrame(Br br, byte[] f, long now) {
+    ctrlFrames++;
+    if (!ctrl) return;
+    try {
+      switch ((char) f[3]) {
+        case '?' -> {
+          line("BRIDGE t_us=" + now + " CTRL_REQUEST br=" + br.moteId);
+          if (hopSeq != null) br.serial.writeArray(hopFrame());
+          if (phase != null) writePhase(br, now);
+        }
+        case 'J' -> {
+          Object o = MiniJson.parse(new String(f, 4, f.length - 4, StandardCharsets.UTF_8));
+          @SuppressWarnings("unchecked")
+          String kind = MiniJson.str((Map<String, Object>) o, "kind");
+          ctrlOutbox.add(new CtrlOut(now, kind, MiniJson.write(MiniJson.obj(o, "data")), br.moteId));
+        }
+        default -> {
+          ctrlErrors++;
+          line("BRIDGE t_us=" + now + " CTRL_ERROR unknown frame type " + (f[3] & 0xFF) + brTag(br));
+        }
+      }
+    } catch (IllegalArgumentException e) {
+      ctrlErrors++;
+      line("BRIDGE t_us=" + now + " CTRL_ERROR " + e.getMessage() + brTag(br));
+    }
+  }
+
+  /** ADVANCE.ctrl record for this client, applied at the window start t. */
+  @SuppressWarnings("unchecked")
+  private void onCtrlRecord(Map<String, Object> r, long t) {
+    ctrlRx++;
+    String kind = MiniJson.str(r, "kind");
+    Map<String, Object> data = MiniJson.obj(r, "data");
+    switch (kind) {
+      case "channel_blacklist" -> {
+        List<Object> seq = MiniJson.list(data, "radio_hopping_sequence");
+        if (!applyBlacklist || seq.isEmpty() || seq.size() > 16) {
+          line("BRIDGE t_us=" + t + " CTRL_RX kind=" + kind + " applied=0");
+          return;
+        }
+        hopSeq = new byte[seq.size()];
+        for (int k = 0; k < hopSeq.length; k++) hopSeq[k] = (byte) (long) (Long) seq.get(k);
+        hopVersion++;
+        for (var b : brs) b.serial.writeArray(hopFrame());
+        line("BRIDGE t_us=" + t + " CTRL_APPLY kind=" + kind + " version=" + hopVersion + " sequence="
+                + MiniJson.write(seq) + " lead_ms=" + hopLeadMs);
+      }
+      case "raw_phase" -> {
+        phase = data;
+        phaseVersion++;
+        for (var b : brs) writePhase(b, t);
+        line("BRIDGE t_us=" + t + " CTRL_APPLY kind=" + kind + " version=" + phaseVersion + " data="
+                + MiniJson.write(data));
+      }
+      default -> line("BRIDGE t_us=" + t + " CTRL_RX kind=" + kind);
+    }
+  }
+
+  private byte[] hopFrame() {
+    byte[] p = new byte[5 + hopSeq.length];
+    p[0] = (byte) (hopVersion >> 8);
+    p[1] = (byte) hopVersion;
+    p[2] = (byte) (hopLeadMs >> 8);
+    p[3] = (byte) hopLeadMs;
+    p[4] = (byte) hopSeq.length;
+    System.arraycopy(hopSeq, 0, p, 5, hopSeq.length);
+    return Slip.ctrlFrame('H', p);
+  }
+
+  /** "#HBS": beacon interval and delay from now to the next target instant of this BR's STA. */
+  private void writePhase(Br br, long now) {
+    long beacon = MiniJson.num(phase, "beacon_us");
+    long tbtt = MiniJson.num(phase, "tbtt_us");
+    for (Object o : MiniJson.list(phase, "targets")) {
+      List<?> tg = (List<?>) o;
+      if ((Long) tg.get(0) != br.moteId) continue;
+      long delay = Math.floorMod(tbtt + (Long) tg.get(1) - now, beacon);
+      byte[] p = new byte[10];
+      p[0] = (byte) (phaseVersion >> 8);
+      p[1] = (byte) phaseVersion;
+      for (int k = 0; k < 4; k++) {
+        p[2 + k] = (byte) (beacon >> (24 - 8 * k));
+        p[6 + k] = (byte) (delay >> (24 - 8 * k));
+      }
+      br.serial.writeArray(Slip.ctrlFrame('S', p));
+      line("BRIDGE t_us=" + now + " CTRL_PHASE br=" + br.moteId + " beacon_us=" + beacon + " delay_us=" + delay);
     }
   }
 
@@ -263,8 +387,8 @@ public class LockstepBridgePlugin implements Plugin {
           if (pl.length() > 0) pl.append(',');
           pl.append(MiniJson.quote(b.prefix));
         }
-        send("{\"body\":{\"name\":" + MiniJson.quote(name) + ",\"prefixes\":[" + pl
-                + "],\"proto\":2},\"type\":\"HELLO\"}");
+        send("{\"body\":{" + (ctrl ? "\"caps\":[\"ctrl\"]," : "") + "\"name\":" + MiniJson.quote(name)
+                + ",\"prefixes\":[" + pl + "],\"proto\":2},\"type\":\"HELLO\"}");
         helloSent = true;
       } else {
         // Produced within [T, t); packets produced at exact time t (before the barrier) are deferred to the next window
@@ -282,6 +406,20 @@ public class LockstepBridgePlugin implements Plugin {
         }
         outbox.clear();
         outbox.addAll(keep);
+        // Phase 3C: BR telemetry of this window as CTRL messages, before READY (same deferral rule as packets)
+        var keepCtrl = new ArrayList<CtrlOut>();
+        for (var c : ctrlOutbox) {
+          if (c.tUs() >= t) {
+            keepCtrl.add(c);
+            continue;
+          }
+          send("{\"body\":{\"data\":" + c.dataJson() + ",\"dst\":\"broker\",\"kind\":" + MiniJson.quote(c.kind())
+                  + ",\"name\":" + MiniJson.quote(name) + ",\"t_us\":" + c.tUs() + "},\"type\":\"CTRL\"}");
+          ctrlTx++;
+          line("BRIDGE t_us=" + c.tUs() + " CTRL_TX kind=" + c.kind() + " br=" + c.brId() + " data=" + c.dataJson());
+        }
+        ctrlOutbox.clear();
+        ctrlOutbox.addAll(keepCtrl);
         send("{\"body\":{\"name\":" + MiniJson.quote(name) + ",\"pkts\":[" + sb + "],\"t_us\":" + t
                 + "},\"type\":\"READY\"}");
         windows++;
@@ -301,6 +439,8 @@ public class LockstepBridgePlugin implements Plugin {
                 + " prefix_replies=" + prefixReplies + " text_frames=" + textFrames + " config_frames=" + configFrames
                 + " deferred=" + deferred + " slip_overflow=" + slipOverflow()
                 + (brs.size() > 1 ? " brs=" + brs.size() + " unroutable=" + unroutable : "")
+                + (ctrl ? " ctrl_tx=" + ctrlTx + " ctrl_rx=" + ctrlRx + " ctrl_frames=" + ctrlFrames
+                        + " ctrl_errors=" + ctrlErrors : "")
                 + " bye=\"" + body.get("reason") + "\"");
         closeEvents();
         sim.stopSimulation((Integer) null);
@@ -331,6 +471,11 @@ public class LockstepBridgePlugin implements Plugin {
           continue;
         }
         sim.scheduleEvent(new InjectEvent(dst, data), trx);
+      }
+      for (Object o : MiniJson.list(body, "ctrl")) {
+        @SuppressWarnings("unchecked")
+        var r = (Map<String, Object>) o;
+        onCtrlRecord(r, t);
       }
       sim.scheduleEvent(barrier, until);
     } catch (RuntimeException e) {

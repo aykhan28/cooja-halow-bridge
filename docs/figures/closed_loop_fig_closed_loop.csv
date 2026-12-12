@@ -1,0 +1,17 @@
+metric,pair,feature,config,runs,mean,min,max
+echo_pdr,(a) Blacklisting,off,closed_loop_baseline,3,71.837,69.52,73.43
+echo_pdr,(a) Blacklisting,on,closed_loop_blacklist,3,95.1,93.55,96.5
+echo_pdr,(b) RAW phase sync,off,closed_loop_baseline,3,71.837,69.52,73.43
+echo_pdr,(b) RAW phase sync,on,closed_loop_sync,3,68.457,67.57,69.18
+drop_interference,(a) Blacklisting,off,closed_loop_baseline,3,77.333,70.0,85.0
+drop_interference,(a) Blacklisting,on,closed_loop_blacklist,3,6.0,5.0,7.0
+drop_interference,(b) RAW phase sync,off,closed_loop_baseline,3,77.333,70.0,85.0
+drop_interference,(b) RAW phase sync,on,closed_loop_sync,3,86.333,83.0,92.0
+halow_mean,(a) Blacklisting,off,closed_loop_baseline,3,113.634,109.053,115.947
+halow_mean,(a) Blacklisting,on,closed_loop_blacklist,3,112.608,109.982,114.16
+halow_mean,(b) RAW phase sync,off,closed_loop_baseline,3,113.634,109.053,115.947
+halow_mean,(b) RAW phase sync,on,closed_loop_sync,3,104.01,101.779,105.776
+rtt_mean,(a) Blacklisting,off,closed_loop_baseline,3,412.228,326.881,542.5
+rtt_mean,(a) Blacklisting,on,closed_loop_blacklist,3,613.289,334.235,1081.754
+rtt_mean,(b) RAW phase sync,off,closed_loop_baseline,3,412.228,326.881,542.5
+rtt_mean,(b) RAW phase sync,on,closed_loop_sync,3,396.814,361.592,424.082

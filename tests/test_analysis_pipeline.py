@@ -1,4 +1,4 @@
-"""Phase 3B benchmark pipeline tests: run_matrix summary rows and plot_results figure generation on synthetic runs
+"""Phase 3B/3C benchmark pipeline tests: run_matrix summary rows and plot_results figure generation on synthetic runs
 (no simulator needed)."""
 import csv
 import json
@@ -21,11 +21,11 @@ def fake_run(run_dir: Path, seed: int, coex: bool) -> dict:
     pk.append({"node": 3, "seq": 6, "cluster": 1, "rtt_ms": None, "tsch_uplink": 20.0, "halow_uplink": None,
                "ns3_echo": None, "halow_downlink": None, "tsch_downlink": None})
     (run_dir / "samples.json").write_text(json.dumps({"run_dir": str(run_dir), "packets": pk}))
-    seg = {k: {"median": 1.0} for k in run_matrix.SEGMENT_KEYS.values()}
+    seg = {k: {"median": 1.0, "mean": 2.0 + seed} for k in run_matrix.SEGMENT_KEYS.values()}
     a = {"pdr": {"tx_counted": 11, "uplink_pdr": 1.0, "echo_pdr": 0.9091,
                  "per_node": {"2": {"tx": 5, "uplink_at_ap": 5, "echo_rx": 5},
                               "3": {"tx": 6, "uplink_at_ap": 5, "echo_rx": 5}}},
-         "rtt_ms": {"sim_log": {"median": 80.0, "p95": 110.0}}, "segments_ms": seg,
+         "rtt_ms": {"sim_log": {"median": 80.0, "p95": 110.0, "mean": 90.0 + seed}}, "segments_ms": seg,
          "energy": {"nodes": {"2": {"radio_duty_cycle": 0.2, "radio_energy_mj": 200.0},
                               "3": {"radio_duty_cycle": 0.1 + 0.01 * seed, "radio_energy_mj": 100.0}}},
          "clock": {"drift_ms": 0.0}, "broker": {"drop_interference": 1 if coex else 0},
@@ -64,3 +64,36 @@ def test_summary_row_and_plots(tmp_path):
     s0 = seg[0]
     total = sum(float(s0[k]) for k in ("tsch_uplink", "halow_uplink", "halow_downlink", "tsch_downlink"))
     assert abs(total - float(s0["rtt_mean_ms"])) < 1e-6
+
+
+def test_closed_loop_columns_and_comparison_figure(tmp_path):
+    rows = []
+    for cfg, coex in (("base", False), ("on", True)):
+        for seed in (1, 2):
+            rd = tmp_path / f"{cfg}-s{seed}"
+            a = fake_run(rd, seed, coex)
+            if coex:
+                a["coexistence"] = {"blacklisted": [20], "per_channel": {"20": {"frames": 4, "overlap": 3},
+                                                                          "0": {"frames": 6, "overlap": 0}},
+                                    "applied": [{"version": 0}, {"version": 1}]}
+                (rd / "cooja_events.log").write_text("COOJA t_us=1 id=2 [INFO: APP ] SYNC seq=1 hold_ms=40\n"
+                                                     "COOJA t_us=2 id=3 [INFO: APP ] SYNC seq=4 hold_ms=60\n")
+            rows.append(run_matrix.summarize(Path(f"{cfg}.yaml"), seed, rd, True, 1.0, a))
+    r = rows[-1]
+    assert (r["coex_checked"], r["coex_overlap"], r["hop_switches"]) == (10, 3, 1)
+    assert (r["sync_held"], r["sync_hold_mean_ms"]) == (2, 50.0)
+    assert r["rtt_mean_ms"] == 92.0 and r["halow_uplink_mean_ms"] == 4.0
+    assert rows[0]["sync_held"] == 0 and rows[0]["sync_hold_mean_ms"] is None
+    csv_path = tmp_path / "summary.csv"
+    with open(csv_path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=run_matrix.COLUMNS)
+        w.writeheader()
+        w.writerows(rows)
+    out = tmp_path / "fig"
+    assert plot_results.main([str(csv_path), "--out", str(out), "--prefix", "cl_", "--formats", "png",
+                              "--compare", "base:on=Feature"]) == 0
+    assert (out / "cl_fig_closed_loop.png").stat().st_size > 0 and (out / "cl_fig_rtt_cdf.png").exists()
+    tab = {(t["metric"], t["config"]): t for t in csv.DictReader(open(out / "cl_fig_closed_loop.csv"))}
+    assert tab[("echo_pdr", "on")]["pair"] == "Feature" and tab[("echo_pdr", "base")]["feature"] == "off"
+    assert float(tab[("rtt_mean", "base")]["mean"]) == 91.5 and tab[("drop_interference", "on")]["mean"] == "1.0"
+    assert float(tab[("halow_mean", "on")]["min"]) == 6.0

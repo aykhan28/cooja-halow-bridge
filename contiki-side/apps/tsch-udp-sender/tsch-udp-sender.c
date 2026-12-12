@@ -4,7 +4,7 @@
  * After joining the network (TSCH + RPL), sends APP_PAYLOAD_LEN-byte timestamped telemetry
  * to APP_DEST_ADDR:APP_DEST_PORT every APP_SEND_INTERVAL_MS and logs the echo reply with RTT.
  * Every APP_TELEMETRY_INTERVAL_MS it also logs cumulative Energest times and TSCH/RPL state.
- * Scenario values come from contiki-side/apps/scenario-conf.h (scripts/generate_scenario.py).
+ * Scenario values come from <run_dir>/firmware/scenario-conf.h (scripts/generate_scenario.py).
  *
  * Payload format (APP_PAYLOAD_LEN >= 24 bytes, big-endian; bytes after offset 24 are zero padding):
  *   0  magic   u32  0x484C5731 ("HLW1")
@@ -19,6 +19,12 @@
  *   APP RX echo seq=<n> from=<addr> rtt_ms=<ms>
  *   APP ENERGEST t_ms=<ms> cpu=<t> lpm=<t> deep_lpm=<t> tx=<t> listen=<t> total=<t> second=<ticks per s>
  *   APP TSCH t_ms=<ms> asn=<asn> assoc=<0|1> joined=<0|1> q=<packets in TSCH queues> tx_seq=<n> echo_rx=<n>
+ *   APP SYNC seq=<n> hold_ms=<ms>     (Phase 3C cross_layer_sync: the packet was held to align with HaLow RAW)
+ *
+ * Phase 3C (HALOW_CTRL_CONF_ENABLED): ../halow-ctrl.c relays hopping-sequence updates and the HaLow phase inside
+ * the cluster; with HALOW_CTRL_CONF_SYNC the periodic packet is held until just before the shared cell that
+ * delivers it to the border router shortly before the end of the serving STA's RAW slot. The send period is
+ * unchanged (the hold does not shift later packets) and the payload timestamp is taken when the packet is sent.
  */
 #include "contiki.h"
 #include <string.h>
@@ -30,6 +36,7 @@
 #include "sys/node-id.h"
 #include "sys/energest.h"
 #include "sys/log.h"
+#include "../halow-ctrl.h"
 
 #define LOG_MODULE "APP"
 #define LOG_LEVEL LOG_LEVEL_INFO
@@ -115,11 +122,34 @@ log_telemetry(void)
            (unsigned long)seq, (unsigned long)echo_rx);
 }
 
+static void
+send_packet(void)
+{
+  static uint8_t buf[PAYLOAD_LEN];
+  uint64_t t = now_us();
+  uint32_t asn = tsch_current_asn.ls4b;
+  seq++;
+  put_u32(buf, PAYLOAD_MAGIC);
+  put_u16(buf + 4, node_id);
+  put_u16(buf + 6, PAYLOAD_LEN);
+  put_u32(buf + 8, seq);
+  put_u32(buf + 12, (uint32_t)(t >> 32));
+  put_u32(buf + 16, (uint32_t)t);
+  put_u32(buf + 20, asn);
+  memset(buf + PAYLOAD_HDR_LEN, 0, PAYLOAD_LEN - PAYLOAD_HDR_LEN);
+  simple_udp_sendto(&conn, buf, PAYLOAD_LEN, &dest);
+  LOG_INFO("TX seq=%lu dst=%s t_ms=%lu asn=%lu\n", (unsigned long)seq, APP_DEST_ADDR,
+           (unsigned long)(t / 1000), (unsigned long)asn);
+}
+
 PROCESS_THREAD(tsch_udp_sender_process, ev, data)
 {
   static struct etimer periodic;
   static struct etimer telemetry;
-  static uint8_t buf[PAYLOAD_LEN];
+#if HALOW_CTRL_CONF_ENABLED
+  static struct etimer hold;
+  static clock_time_t hold_ticks;
+#endif
 
   PROCESS_BEGIN();
 
@@ -129,6 +159,9 @@ PROCESS_THREAD(tsch_udp_sender_process, ev, data)
   }
   simple_udp_register(&conn, APP_LOCAL_PORT, NULL, APP_DEST_PORT, udp_rx_callback);
   LOG_INFO("START node=%u dest=%s port=%u\n", node_id, APP_DEST_ADDR, APP_DEST_PORT);
+#if HALOW_CTRL_CONF_ENABLED
+  halow_ctrl_init(0);
+#endif
 
   etimer_set(&periodic, SEND_INTERVAL);
   etimer_set(&telemetry, TELEMETRY_INTERVAL);
@@ -139,6 +172,14 @@ PROCESS_THREAD(tsch_udp_sender_process, ev, data)
       log_telemetry();
       continue;
     }
+#if HALOW_CTRL_CONF_ENABLED
+    if(data == &hold) {
+      LOG_INFO("SYNC seq=%lu hold_ms=%lu\n", (unsigned long)seq + 1,
+               (unsigned long)(hold_ticks * 1000 / CLOCK_SECOND));
+      send_packet();
+      continue;
+    }
+#endif
     if(data != &periodic) {
       continue;
     }
@@ -149,20 +190,14 @@ PROCESS_THREAD(tsch_udp_sender_process, ev, data)
       continue;
     }
 
-    uint64_t t = now_us();
-    uint32_t asn = tsch_current_asn.ls4b;
-    seq++;
-    put_u32(buf, PAYLOAD_MAGIC);
-    put_u16(buf + 4, node_id);
-    put_u16(buf + 6, PAYLOAD_LEN);
-    put_u32(buf + 8, seq);
-    put_u32(buf + 12, (uint32_t)(t >> 32));
-    put_u32(buf + 16, (uint32_t)t);
-    put_u32(buf + 20, asn);
-    memset(buf + PAYLOAD_HDR_LEN, 0, PAYLOAD_LEN - PAYLOAD_HDR_LEN);
-    simple_udp_sendto(&conn, buf, PAYLOAD_LEN, &dest);
-    LOG_INFO("TX seq=%lu dst=%s t_ms=%lu asn=%lu\n", (unsigned long)seq, APP_DEST_ADDR,
-             (unsigned long)(t / 1000), (unsigned long)asn);
+#if HALOW_CTRL_CONF_ENABLED
+    hold_ticks = halow_ctrl_sync_delay();
+    if(hold_ticks > 0) {
+      etimer_set(&hold, hold_ticks);
+      continue;
+    }
+#endif
+    send_packet();
   }
 
   PROCESS_END();

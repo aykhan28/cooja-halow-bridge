@@ -1,4 +1,8 @@
-# Phase 3B: Cross-Layer Control Channel and Sub-1 GHz Coexistence Model
+# Phase 3B/3C: Cross-Layer Control Channel, Sub-1 GHz Coexistence Model and Closed Loop
+
+Sections 1-4 describe Phase 3B. Phase 3C (sections 5-6) closes the control loop inside Cooja — the border router
+applies channel blacklists to the live TSCH hopping sequence and the TSCH senders align their uplink to the HaLow
+RAW phase — and builds the Contiki firmware of every run in a private directory.
 
 Phase 3B adds three things to the lockstep bridge without changing its time semantics:
 
@@ -52,13 +56,16 @@ message types, and they never receive a `CTRL` message, only `ADVANCE`.
 |---|---|---|
 | `halow_config` | ns-3 (`--ctrl=1`), first window → `broker` | `beacon_us`, `channel_mhz`, `dtim_period`, `num_stas`, `raw_groups`, `raw_slot_us` |
 | `halow_tx` | ns-3 (`--ctrl=1`), every window with HaLow TX → `broker` | `intervals: [[start_us, duration_us, node], ...]`, node 0 = AP, k = STA k (PHY TX state) |
-| `beacon_phase` | any → `broker` | `tbtt_us` (overrides the predicted beacon phase) |
+| `beacon_phase` | ns-3 (`--beaconCtrl=1`, 3C) or any → `broker` | `tbtt_us`, optional `airtime_us` (overrides the predicted beacon phase; feeds the phase aligner) |
 | `traffic_period` | fake Cooja client (`--ctrl-peer`) → peer | `node`, `period_us`, `jitter_us` (BR → AP traffic notice) |
-| `channel_blacklist` | broker (coexistence, blacklist mode) → TSCH clients | `t_us`, `channels`, `hopping_sequence` |
+| `channel_blacklist` | broker (coexistence, blacklist mode) → TSCH clients | `t_us`, `channels`, `hopping_sequence`; with a radio-channel mapping (3C) also `radio_channels`, `radio_hopping_sequence` |
+| `raw_phase` | broker (phase aligner, 3C) → Cooja | `version`, `beacon_us`, `tbtt_us`, `airtime_us`, `targets: [[br, target_offset_us, slot_start_us, slot_us], ...]` |
+| `tsch_hopping` | Cooja border router (3C) → `broker` | `br`, `net_us`, `asn`, `version`, `sequence` (IEEE 802.15.4 channels in use) |
+| `br_status` | Cooja border router (3C), every telemetry period → `broker` | `br`, `net_us`, `asn`, `queue`, `routes`, `hop_len`, `hop_version` |
 
-The ns-3 client logs received records as `CTRL_RX` events. The Cooja plugin does not announce `ctrl` yet, so
-blacklist records addressed to it are counted, logged in `ctrl_trace.jsonl` and not delivered; applying them inside
-Contiki's TSCH hopping sequence is future work.
+The ns-3 client logs received records as `CTRL_RX` events. In Phase 3B the Cooja plugin did not announce `ctrl`, so
+blacklist records addressed to it were only counted and logged; since Phase 3C it announces the capability when
+`cross_layer.cooja_ctrl` (or a feature that needs it) is on and applies them (section 5).
 
 The broker writes every routed record and every coexistence drop to `ctrl_trace.jsonl` (`--ctrl-trace`), separate
 from the delivery trace `lockstep_trace.jsonl`, whose format is unchanged. Its result JSON gains `ctrl_*` and
@@ -170,8 +177,164 @@ numbers:
 |---|---|
 | `tests/test_ctrl_channel.py` | CTRL encoding/validation, reserved names, capability gating, deterministic routing order, byte-identical legacy `ADVANCE`, broker-addressed telemetry, end-to-end ZeroMQ run with fake clients |
 | `tests/test_interference.py` | config validation, spectral overlap, slot mapping, beacon/background/telemetry activity, deterministic PER, blacklist feedback, broker integration, run-to-run determinism over ZeroMQ |
-| `tests/test_generate_scenario.py` | Phase 3B sections off by default (Phase 3A arguments unchanged), rendering and validation |
-| `tests/test_analysis_pipeline.py` | `run_matrix` summary rows and `plot_results` figures on synthetic runs |
+| `tests/test_generate_scenario.py` | Phase 3B sections off by default (Phase 3A arguments unchanged), rendering and validation; Phase 3C run-private firmware, closed-loop and phase-alignment rendering and validation |
+| `tests/test_closed_loop.py` | Phase 3C RAW slot layout, phase aligner (emission on change, integer-only records), closed-loop coexistence model (blacklist effective only once reported, radio-channel mapping, network-time ASN alignment), broker routing of `raw_phase` |
+| `tests/test_analysis_pipeline.py` | `run_matrix` summary rows (Phase 3C columns included) and `plot_results` figures, `--prefix` and `--compare`, on synthetic runs |
 
 The GitHub Actions workflow `.github/workflows/ci.yml` runs pyflakes, the pytest suite, the generator over every
 bundled configuration and a shell syntax check on Python 3.11 and 3.12.
+
+The Java plugin's SLIP/JSON self-test (`contiki-side/cooja-lockstep/test/LockstepSelfTest.java`, run by
+`scripts/build_cooja_lockstep.sh`) covers the Phase 3C bridge control frames and the JSON writer.
+
+## 5. Phase 3C: closed loop inside Cooja
+
+### Data path
+
+```
+ns-3 ──halow_config, halow_tx, beacon_phase──▶ broker ──channel_blacklist, raw_phase──▶ Cooja plugin
+  ▲                                              ▲                                          │ SLIP "#HBH" / "#HBS"
+  │                                              └──────tsch_hopping, br_status (CTRL)──────┤ SLIP "#HBJ"
+  └──────────────── data packets (unchanged) ─────────────────────────────────────────── border router
+                                                                                            │ UDP ff02::1:9101
+                                                                                        TSCH senders
+```
+
+Every arrow is deterministic: CTRL records cross the broker at window boundaries (section 1), SLIP frames are
+written by the plugin on the Cooja simulation thread at the window start, and the TSCH side acts at instants of TSCH
+network time.
+
+### Bridge control frames on the border router's serial line
+
+The plugin and the border router share the SLIP line that carries IPv6. Control frames start with `#HB` and can never
+be IPv6 (whose first byte is `0x6X`); in Contiki they reach `tcpip_input()` like any SLIP frame and are consumed by a
+`netstack_ip_packet_processor` before the IPv6 stack sees them.
+
+| Frame | Direction | Payload (big-endian) |
+|---|---|---|
+| `#HBH` | plugin → BR | `version u16`, `lead_ms u16`, `len u8`, `channels[len]`: new hopping sequence |
+| `#HBS` | plugin → BR | `version u16`, `beacon_us u32`, `target_delay_us u32`: time from now to the next uplink target |
+| `#HB?` | BR → plugin | request for the current state (sent once TSCH runs; the plugin re-sends the cached frames) |
+| `#HBJ` | BR → plugin | `{"kind": ..., "data": {...}}` telemetry, forwarded to the broker as `CTRL` with the frame's virtual time |
+
+### Interference-aware channel blacklisting (`cross_layer.tsch_blacklist`)
+
+1. The coexistence model (blacklist mode) decides to drop a channel and emits `channel_blacklist` with the
+   remaining sequence translated to IEEE 802.15.4 radio channels: entry *i* of `tsch_network.hopping_sequence` (the
+   channels Cooja hops over) is entry *i* of `coexistence.tsch_hopping_sequence` (the Sub-1 GHz frequency plan).
+2. The plugin writes `#HBH` to every border router.
+3. The border router picks a switch instant in TSCH network time (`tsch_get_network_uptime_ticks()`, derived from the
+   ASN and therefore common to every synchronized node), at least `cross_layer.hop_switch_lead_ms` ahead and in the
+   middle of a timeslot, and announces `{version, switch time, sequence}` to its cluster with link-local multicast UDP
+   (three times, 0.5 s apart; re-announced every 5 s). Nodes relay a new version once (bounded flood for multi-hop
+   clusters) and install it with a timer at the switch instant, so the whole cluster changes channels between the
+   same two timeslots. If another update arrives while a switch is pending, the border router queues it instead of
+   cancelling the pending switch, which nodes may already have scheduled.
+4. Nodes that missed the announcements still converge: EBs carry the hopping-sequence IE
+   (`TSCH_PACKET_CONF_EB_WITH_HOPPING_SEQUENCE`) and Contiki adopts its time source's sequence from its EBs.
+5. After the switch the border router reports `tsch_hopping`. With `closed_loop: true` (set by the generator when
+   Cooja reports telemetry and a radio-channel mapping exists) the coexistence model takes the channel of every hop
+   from the sequence the border router reported for that time, and the ASN from the reported TSCH network time
+   (`net_us` paired with the frame's virtual time), instead of from its own decisions and `t // timeslot`. A
+   blacklist decision therefore only protects packets once the TSCH network really avoids the channel.
+
+### HaLow RAW phase alignment (`cross_layer.cross_layer_sync`)
+
+ns-3 buffers the AP's reply for the dozing ghost STA until that STA's next RAW slot. A packet that reaches the bridge
+outside the STA's slot waits for the slot, and its reply then waits for the slot of the next beacon interval; a
+packet that arrives late inside the slot is sent at once and its reply waits the least. Alignment:
+
+1. ns-3 (`--beaconCtrl=1`) reports `beacon_phase`: the TBTT is the time of the AP's `S1gBeaconBroadcasted` trace,
+   the airtime that of the AP PHY transmission starting within 2 ms of it; a record is sent only when the phase changes.
+2. The broker's phase aligner (`bridge/closed_loop.py`, `--phase-align`) computes the RAW slot of the STA that serves
+   each border router (same layout rules as the ns-3 client and the 802.11ah STA MAC) and sends `raw_phase` with the
+   target offset = end of the slot − `cross_layer.sync_guard_us`.
+3. The plugin converts the target to a delay from the current virtual time (`#HBS`); the border router converts it
+   to a phase of TSCH network time and announces it like a hopping update.
+4. A sender holds each periodic packet (at most `sync_max_wait_ms`; the send period is unchanged) and hands it to
+   TSCH in time for the first shared cell (6TiSCH minimal schedule: timeslot 0 of every slotframe) whose reception at
+   the border router falls in the `sync_window_us` window that ends at the target. Contiki TSCH chooses the packet of
+   an active cell at the end of the previous active slot, so the packet is queued 3 ms after the previous shared cell
+   starts — queuing it just before the target cell would cost a whole slotframe.
+
+### Configuration
+
+```yaml
+tsch_network:
+  hopping_sequence: [11, 12, 13, 14, 15, 16, 17, 18]   # null = Contiki default (single channel 20)
+  eb_period_s: 1                                       # null = Contiki default (multi-channel joins faster)
+cross_layer:
+  enabled: true
+  cooja_ctrl: true          # plugin caps ["ctrl"], BR telemetry; implied by the two switches below
+  tsch_blacklist: false     # apply channel_blacklist in Contiki (needs coexistence mode blacklist + hopping_sequence)
+  cross_layer_sync: false   # RAW phase alignment (also enables ns-3 --ctrl=1 --beaconCtrl=1)
+  hop_switch_lead_ms: 3000
+  sync_guard_us: 4000
+  sync_window_us: 10000
+  sync_max_wait_ms: 1000
+coexistence:
+  tsch_hopping_sequence: [0, 8, 16, 20, 24, 32, 40, 48]  # same length as tsch_network.hopping_sequence
+```
+
+All Phase 3C switches are off by default; with them off the generated firmware configuration, plugin configuration
+and broker/ns-3 arguments are those of Phase 3B (only the firmware location changes, section 6).
+
+### Results
+
+Matrix: `configs/closed_loop_{baseline,blacklist,sync}.yaml` × seeds 1–3, 120 s virtual time, Δ = L = 1 ms
+(summary in [`analysis/results_closed_loop.csv`](../analysis/results_closed_loop.csv)). Six TSCH nodes send every 2 s
+over an 8-channel hopping sequence (radio channels 11–18 ↔ model channels 0–48, two of which overlap the 1 MHz HaLow
+channel), with 50 % background HaLow load and two STAs sharing the beacon interval as RAW slots. The baseline has the
+closed-loop telemetry on and both features off.
+
+| Mean over 3 seeds (min–max) | Baseline | (a) Blacklisting | (b) RAW phase sync |
+|---|---|---|---|
+| Echo PDR | 71.8 % (69.5–73.4) | **95.1 %** (93.6–96.5) | 68.5 % (67.6–69.2) |
+| Uplink PDR at the AP | 88.4 % | 98.5 % | 84.2 % |
+| Coexistence drops per run | 77.3 (70–85) | **6.0** (5–7) | 86.3 (83–92) |
+| BR hops overlapping HaLow / checked | 89 / 541 | 7 / 574 | 98 / 537 |
+| Hopping-sequence switches | – | 2 (both overlapping channels, at 27–35 s) | – |
+| HaLow latency (uplink + downlink), mean | 113.6 ms | 112.6 ms | **104.0 ms** |
+| HaLow uplink / downlink, median | 8.8 / 104.6 ms | 6.6 / 98.8 ms | **4.2 / 90.6 ms** |
+| TSCH uplink, median | 47.9 ms | 66.2 ms | 59.3 ms |
+| RTT mean (pooled median / p95) | 412 ms (277 / 1249) | 613 ms (301 / 2758) | 397 ms (269 / 1050) |
+| Packets held for alignment, mean hold | – | – | 294 per run, 44 ms |
+| Radio duty cycle (mean per node) | 14.0 % | 14.1 % | 14.2 % |
+| Clock drift | 0.0 ms | 0.0 ms | 0.0 ms |
+
+* **Blacklisting closes the loop as intended.** Both overlapping channels are removed in every seed; each switch is
+  applied by all seven motes at the same ASN, and the coexistence model, which follows the sequence the border router
+  reports, sees overlaps drop from 89 to 7 per run (the remaining ones precede the switches). Echo PDR rises by
+  23 points. Latency statistics are over delivered packets, and blacklisting delivers a third more of them; seed 2
+  forms its network late (nodes join RPL at 16–20 s) and its queues stay long until ~60 s, which inflates the mean RTT
+  (1082 ms for that seed, 334 and 424 ms for the others) and the p95.
+* **RAW phase alignment shortens the HaLow segment.** Uplink packets reach the bridge late inside their STA's RAW
+  slot, so the HaLow uplink median halves and the echo leaves the AP one RAW slot earlier (downlink median −14 ms);
+  the mean RTT and its spread decrease. The cost is the hold on the TSCH side (TSCH uplink median +11 ms). Aligning
+  the border router's traffic to the RAW slot also aligns it with HaLow's own transmissions, so on a hopping
+  sequence that still contains overlapping channels the coexistence losses grow (77 → 86 per run) and echo PDR drops
+  by 3 points. Phase alignment therefore pays off when the overlapping channels are blacklisted or the bands are
+  separated; the two switches can be combined.
+* Determinism and isolation: a rerun of seed 1 of the blacklisting and of the sync scenario is byte-identical to the
+  matrix run (delivery trace, Cooja events, ns-3 log, virtual CSV and `ctrl_trace.jsonl`), and `configs/default.yaml`
+  with Phase 3C code is byte-identical to the Phase 3B run. These three reruns were executed in parallel, each with its
+  own compile-time configuration in its own firmware directory.
+
+![Closed-loop comparison](figures/closed_loop_fig_closed_loop.png)
+
+Further figures for the matrix: `docs/figures/closed_loop_fig_segment_latency.*`, `closed_loop_fig_rtt_cdf.*`,
+`closed_loop_fig_node_energy_pdr.*`.
+
+## 6. Per-run build isolation
+
+`scripts/generate_scenario.py` copies `contiki-side/apps` (without build outputs) into `<run_dir>/firmware/` and
+writes `scenario-conf.h` there; the generated `.csc` points Cooja at these sources and passes the project-local
+`CONTIKI` path. `common-tsch-conf.h` includes `scenario-conf.h` from its own directory, so each run compiles against
+its own header into its own `build/` directory. Consequences:
+
+* two runs with different compile-time values (slotframe length, hopping sequence, closed-loop switches) can be
+  generated and executed back to back or in parallel (with different broker ports) without overwriting each other's
+  header, objects or firmware images;
+* the shared source tree is never modified by a run, and a run directory documents the exact firmware sources it used;
+* `scenario-conf.h` is rewritten only when its content changes, so regenerating into an existing run directory does
+  not force a rebuild. The cost is one full firmware build per run (a few seconds with `-j`).

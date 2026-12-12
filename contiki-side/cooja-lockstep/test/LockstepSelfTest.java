@@ -55,6 +55,17 @@ public class LockstepSelfTest {
     boolean threw = false;
     try { MiniJson.parse("{\"a\":1.5}"); } catch (IllegalArgumentException e) { threw = true; }
     check(threw, "fractional number rejected");
+    // Phase 3C: bridge control frames and JSON writer
+    byte[] cf = Slip.ctrlFrame('H', new byte[] {0, 1, 0x0b, (byte) 0xb8, 2, 11, 12});
+    List<byte[]> cfr = new ArrayList<>();
+    Slip d2 = new Slip(cfr::add);
+    for (byte b : cf) d2.feed(b);
+    check(cfr.size() == 1 && Slip.classify(cfr.get(0)) == Slip.Kind.BRIDGE_CTRL && cfr.get(0)[3] == 'H'
+          && cfr.get(0).length == 11, "#HBH control frame");
+    check(Slip.classify("#HBJ{}".getBytes()) == Slip.Kind.BRIDGE_CTRL, "#HBJ telemetry frame");
+    check(Slip.classify("#HB".getBytes()) == Slip.Kind.TEXT, "short # frame is text");
+    String tj = "{\"kind\":\"br_status\",\"data\":{\"br\":1,\"net_us\":-1,\"seq\":[11,12],\"ok\":true,\"x\":null}}";
+    check(MiniJson.write(MiniJson.parse(tj)).equals(tj), "JSON write round trip");
     System.out.println(fails == 0 ? "SELFTEST OK" : "SELFTEST FAIL " + fails);
     System.exit(fails == 0 ? 0 : 1);
   }

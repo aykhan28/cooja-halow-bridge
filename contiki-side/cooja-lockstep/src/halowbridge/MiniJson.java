@@ -118,6 +118,42 @@ public final class MiniJson {
     return sb.append('"').toString();
   }
 
+  /** Compact serialization of a parsed value (Map, List, String, Long/Integer, Boolean, null). */
+  public static String write(Object v) {
+    var sb = new StringBuilder();
+    write(sb, v);
+    return sb.toString();
+  }
+
+  private static void write(StringBuilder sb, Object v) {
+    if (v == null) {
+      sb.append("null");
+    } else if (v instanceof String x) {
+      sb.append(quote(x));
+    } else if (v instanceof Long || v instanceof Integer || v instanceof Boolean) {
+      sb.append(v);
+    } else if (v instanceof Map<?, ?> m) {
+      sb.append('{');
+      boolean first = true;
+      for (var e : m.entrySet()) {
+        if (!first) sb.append(',');
+        first = false;
+        sb.append(quote(String.valueOf(e.getKey()))).append(':');
+        write(sb, e.getValue());
+      }
+      sb.append('}');
+    } else if (v instanceof List<?> l) {
+      sb.append('[');
+      for (int k = 0; k < l.size(); k++) {
+        if (k > 0) sb.append(',');
+        write(sb, l.get(k));
+      }
+      sb.append(']');
+    } else {
+      throw new IllegalArgumentException("JSON: unsupported value type " + v.getClass().getSimpleName());
+    }
+  }
+
   @SuppressWarnings("unchecked")
   public static Map<String, Object> obj(Object o, String key) {
     Object v = o instanceof Map<?, ?> m ? m.get(key) : null;

@@ -1,4 +1,4 @@
-"""Tests for scripts/generate_scenario.py (YAML scenario rendering, Phase 3A)."""
+"""Tests for scripts/generate_scenario.py (YAML scenario rendering, Phase 3A-3C)."""
 import json
 import math
 import sys
@@ -14,7 +14,7 @@ import generate_scenario as gs  # noqa: E402
 
 def run(tmp_path, config, *sets):
     out = tmp_path / "run"
-    res = gs.generate(Path(config), out, "tcp://127.0.0.1:5999", list(sets), conf_h=tmp_path / "scenario-conf.h")
+    res = gs.generate(Path(config), out, "tcp://127.0.0.1:5999", list(sets))
     return res, out, json.loads((out / "scenario.json").read_text())
 
 
@@ -36,7 +36,7 @@ def test_default_config_reproduces_phase2_network(tmp_path):
     ns3 = (out / "ns3.args").read_text().split()
     assert "--numStas=1" in ns3 and "--beaconUs=102400" in ns3 and "--rawSlotUs=0" in ns3
     assert "--subnets=fd00::/64@1" in ns3
-    conf = (tmp_path / "scenario-conf.h").read_text()
+    conf = (out / "firmware" / "scenario-conf.h").read_text()
     assert "TSCH_SCHEDULE_CONF_DEFAULT_LENGTH 3" in conf and "APP_SEND_INTERVAL_MS 5000" in conf
     assert "APP_PAYLOAD_LEN 24" in conf
     assert res["contiki_conf_changed"] is True
@@ -149,3 +149,78 @@ def test_coexistence_model_activity_does_not_need_ns3_telemetry(tmp_path):
 def test_invalid_coexistence_values_are_rejected(tmp_path, override):
     with pytest.raises(gs.ConfigError):
         run(tmp_path, ROOT / "configs/default.yaml", "coexistence.enabled=true", override)
+
+
+# --------------------------------------------------------------------------- Phase 3C
+def test_firmware_is_built_from_a_run_private_copy(tmp_path):
+    res, out, _ = run(tmp_path, ROOT / "configs/default.yaml")
+    fw = out.resolve() / "firmware"
+    assert res["firmware_dir"] == str(fw)
+    assert (fw / "border-router" / "border-router.c").is_file() and (fw / "common-tsch-conf.h").is_file()
+    assert (fw / "halow-ctrl.c").is_file() and not (fw / "border-router" / "build").exists()
+    root = ET.parse(out / "sim.csc").getroot()
+    sources = [e.text for e in root.iter("source")]
+    assert sources == [str(fw / "border-router" / "border-router.c"),
+                       str(fw / "tsch-udp-sender" / "tsch-udp-sender.c")]
+    assert all(f"CONTIKI={gs.CONTIKI}" in e.text for e in root.iter("commands"))
+    # the shared source tree never receives a generated header
+    assert not (gs.APPS / "scenario-conf.h").exists()
+    # Phase 3C features off: no Phase 3C defines, no ctrl keys in the plugin configuration
+    assert "HALOW_CTRL" not in (fw / "scenario-conf.h").read_text()
+    assert root.find("plugin/plugin_config/ctrl") is None
+
+
+def test_two_runs_with_different_compile_time_values_do_not_interfere(tmp_path):
+    a = gs.generate(ROOT / "configs/default.yaml", tmp_path / "a", "tcp://127.0.0.1:5998",
+                    ["tsch_network.slotframe_length=5"])
+    b = gs.generate(ROOT / "configs/default.yaml", tmp_path / "b", "tcp://127.0.0.1:5999",
+                    ["tsch_network.slotframe_length=11"])
+    ha = (Path(a["firmware_dir"]) / "scenario-conf.h").read_text()
+    hb = (Path(b["firmware_dir"]) / "scenario-conf.h").read_text()
+    assert "DEFAULT_LENGTH 5" in ha and "DEFAULT_LENGTH 11" in hb
+
+
+def closed_loop_sets(*extra):
+    return ["coexistence.enabled=true", "coexistence.mode=blacklist",
+            "coexistence.tsch_hopping_sequence=[0, 8, 16, 20, 24, 32, 40, 48]",
+            "tsch_network.hopping_sequence=[11, 12, 13, 14, 15, 16, 17, 18]", *extra]
+
+
+def test_tsch_blacklist_enables_cooja_ctrl_and_closed_loop_model(tmp_path):
+    res, out, _ = run(tmp_path, ROOT / "configs/default.yaml",
+                      *closed_loop_sets("cross_layer.tsch_blacklist=true", "tsch_network.eb_period_s=1"))
+    assert res["cooja_ctrl"] and res["tsch_blacklist"] and not res["cross_layer_sync"]
+    model = json.loads((out / "coexistence.json").read_text())
+    assert model["closed_loop"] is True and model["tsch_radio_channels"] == [11, 12, 13, 14, 15, 16, 17, 18]
+    conf = (out / "firmware" / "scenario-conf.h").read_text()
+    assert "TSCH_CONF_DEFAULT_HOPPING_SEQUENCE (uint8_t[]){ 11, 12, 13, 14, 15, 16, 17, 18 }" in conf
+    assert "HALOW_CTRL_CONF_ENABLED 1" in conf and "HALOW_CTRL_CONF_SYNC 0" in conf
+    assert "TSCH_CONF_EB_PERIOD (1000 * CLOCK_SECOND / 1000)" in conf
+    plug = ET.parse(out / "sim.csc").getroot().find("plugin/plugin_config")
+    assert plug.find("ctrl").text == "true" and plug.find("apply_blacklist").text == "true"
+    assert "--ctrl-trace" in (out / "broker.args").read_text()
+
+
+def test_cross_layer_sync_renders_phase_alignment(tmp_path):
+    res, out, _ = run(tmp_path, ROOT / "configs/multi_gw_10n.yaml", "cross_layer.cross_layer_sync=true")
+    assert res["cooja_ctrl"] and res["cross_layer_sync"] and res["ctrl"]
+    ns3 = (out / "ns3.args").read_text().split()
+    assert "--ctrl=1" in ns3 and "--beaconCtrl=1" in ns3
+    broker = (out / "broker.args").read_text().split()
+    phase = json.loads(Path(broker[broker.index("--phase-align") + 1]).read_text())
+    assert phase["targets"] == [[1, 1], [2, 2]] and phase["guard_us"] == 4000
+    assert "HALOW_CTRL_CONF_SYNC 1" in (out / "firmware" / "scenario-conf.h").read_text()
+    plug = ET.parse(out / "sim.csc").getroot().find("plugin/plugin_config")
+    assert plug.find("apply_blacklist").text == "false"
+
+
+@pytest.mark.parametrize("sets", [
+    ["cross_layer.tsch_blacklist=true"],                                   # no coexistence model
+    ["coexistence.enabled=true", "coexistence.mode=blacklist", "cross_layer.tsch_blacklist=true"],  # no sequence
+    closed_loop_sets("tsch_network.hopping_sequence=[11, 12]", "cross_layer.tsch_blacklist=true"),  # length
+    ["tsch_network.hopping_sequence=[10, 11]"], ["tsch_network.hopping_sequence=[11, 11]"],
+    ["cross_layer.cross_layer_sync=1"], ["cross_layer.hop_switch_lead_ms=10"],
+])
+def test_invalid_phase3c_values_are_rejected(tmp_path, sets):
+    with pytest.raises(gs.ConfigError):
+        run(tmp_path, ROOT / "configs/default.yaml", *sets)

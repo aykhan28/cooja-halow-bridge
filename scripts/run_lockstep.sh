@@ -27,7 +27,9 @@ EP="tcp://127.0.0.1:$PORT"   # JeroMQ's ipc:// transport is incompatible with li
 if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then echo "port $PORT already in use" >&2; exit 1; fi
 mkdir -p "$RUN_DIR"; RUN_DIR="$(cd "$RUN_DIR" && pwd)"
 
-# Run-specific scenario: sim.csc, ns3.args, broker.args, scenario.env/json (+ contiki-side/apps/scenario-conf.h)
+# Run-specific scenario: sim.csc, ns3.args, broker.args, scenario.env/json and firmware/ (run-private copy of
+# contiki-side/apps with its own scenario-conf.h; Cooja builds the motes there, so concurrent or consecutive runs
+# with different compile-time values never overwrite each other's header, objects or firmware images)
 GEN=(--out "$RUN_DIR" --broker "$EP" --recv-timeout-ms 600000)
 [ -z "$SIM_S_ARG" ] || GEN+=(--duration-s "$SIM_S_ARG")
 [ -z "${SEED:-}" ] || GEN+=(--seed "$SEED")
@@ -39,7 +41,7 @@ for kv in ${SET:-}; do GEN+=(--set "$kv"); done
 . "$RUN_DIR/scenario.env"
 printf 'DEFAULT_PROJECTDIRS=%s\n' "$PLUGIN" > "$RUN_DIR/cooja.user.properties"
 cat > "$RUN_DIR/params.txt" <<EOF
-sim_s=$SIM_S ns3=$NS3_MODE seed=$SEED delta_us=$DELTA_US link_us=$LINK_US endpoint=$EP config=$(basename "$CONFIG") stas=$NUM_STAS brs=$NUM_BRS nodes=$NUM_NODES ctrl=${CTRL_ENABLED:-0} coexistence=${COEXISTENCE_ENABLED:-0}
+sim_s=$SIM_S ns3=$NS3_MODE seed=$SEED delta_us=$DELTA_US link_us=$LINK_US endpoint=$EP config=$(basename "$CONFIG") stas=$NUM_STAS brs=$NUM_BRS nodes=$NUM_NODES ctrl=${CTRL_ENABLED:-0} coexistence=${COEXISTENCE_ENABLED:-0} cooja_ctrl=${COOJA_CTRL:-0} tsch_blacklist=${TSCH_BLACKLIST:-0} cross_layer_sync=${CROSS_LAYER_SYNC:-0}
 EOF
 mapfile -t BROKER_ARGS < "$RUN_DIR/broker.args"
 mapfile -t NS3_ARGS < "$RUN_DIR/ns3.args"

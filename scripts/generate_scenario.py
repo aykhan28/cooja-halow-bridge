@@ -11,10 +11,14 @@ Writes into <run_dir>:
   scenario.env    shell variables for scripts/run_lockstep.sh (SIM_S, SEED, DELTA_US, LINK_US, ...)
   scenario.json   fully resolved configuration plus derived topology (motes, clusters, hops, prefixes, STAs)
   coexistence.json  Sub-1 GHz coexistence model configuration for the broker (only when coexistence.enabled)
+  phase_align.json  HaLow beacon/RAW phase alignment configuration for the broker (only when cross_layer_sync)
+  firmware/       run-private copy of contiki-side/apps plus firmware/scenario-conf.h (Contiki compile-time values)
 
-and contiki-side/apps/scenario-conf.h (Contiki compile-time values), rewritten only when its content changes so
-that unchanged scenarios do not trigger a firmware rebuild. One checkout therefore builds one Contiki configuration
-at a time: do not run scenarios with different compile-time values in parallel.
+Per-run build isolation (Phase 3C): Cooja compiles the motes from firmware/ inside the run directory, so the
+generated header, the object files and the firmware images of one run never touch the shared source tree or
+another run. Runs with different compile-time values can therefore be generated and executed in parallel (with
+different broker ports) or back to back without rebuilding each other's firmware. scenario-conf.h is rewritten
+only when its content changes, so re-generating into an existing run directory does not force a rebuild.
 
 Mote numbering: border routers are motes 1..B, TSCH senders are motes B+1..B+N. Sender i belongs to cluster
 (i * B) // N (contiguous blocks). Clusters are separated by more than the interference range, so each one is an
@@ -27,6 +31,7 @@ import copy
 import json
 import math
 import random
+import shutil
 import sys
 from collections import deque
 from pathlib import Path
@@ -37,8 +42,9 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from bridge.interference import CoexistenceConfig, CoexistenceConfigError  # noqa: E402
-SCENARIO_CONF_H = ROOT / "contiki-side" / "apps" / "scenario-conf.h"
 APPS = ROOT / "contiki-side" / "apps"
+CONTIKI = ROOT / "third_party" / "contiki-ng"
+FIRMWARE_DIR = "firmware"          # run-private copy of APPS inside the run directory
 
 DEFAULTS = {
     "simulation": {"duration_s": 60, "delta_ms": 1.0, "link_delay_ms": 1.0, "seed": 1, "ns3_rng_run": 1},
@@ -47,6 +53,9 @@ DEFAULTS = {
         "tx_range_m": 50.0, "interference_range_m": 100.0, "star_radius_m": 30.0, "grid_spacing_m": 30.0,
         "disk_radius_m": 80.0, "topology_seed": None, "slotframe_length": 3, "traffic_interval_s": 5,
         "payload_bytes": 24, "telemetry_interval_s": 10,
+        # Phase 3C: IEEE 802.15.4 channels of the Cooja TSCH hopping sequence (null = single channel 20) and the
+        # enhanced-beacon period (null = Contiki default); multi-channel sequences join faster with short EB periods
+        "hopping_sequence": None, "eb_period_s": None,
     },
     "halow_network": {
         "num_stas": 1, "channel_mhz": 1, "beacon_interval_ms": 102.4, "dtim_period": 1, "raw_groups": 1,
@@ -55,7 +64,12 @@ DEFAULTS = {
     "energy_model": {"voltage_v": 3.0,
                      "current_ma": {"tx": 17.4, "listen": 18.8, "cpu": 1.8, "lpm": 0.0545, "deep_lpm": 0.0001}},
     # Phase 3B: cross-layer CTRL channel (ns-3 HaLow TX telemetry + broker CTRL event log)
-    "cross_layer": {"enabled": False},
+    # Phase 3C: closed loop inside Cooja. cooja_ctrl: the Cooja plugin announces caps ["ctrl"] and forwards
+    # border-router telemetry; tsch_blacklist: channel_blacklist records are applied to the live Contiki TSCH hopping
+    # sequence; cross_layer_sync: TSCH senders time their uplink to the HaLow beacon / RAW slot phase.
+    "cross_layer": {"enabled": False, "cooja_ctrl": False, "tsch_blacklist": False, "cross_layer_sync": False,
+                    "hop_switch_lead_ms": 3000, "sync_guard_us": 4000, "sync_window_us": 10000,
+                    "sync_max_wait_ms": 1000},
     # Phase 3B: Sub-1 GHz HaLow/TSCH coexistence model (bridge/interference.py). The HaLow bandwidth and beacon
     # interval come from halow_network; seed null = simulation.seed.
     "coexistence": {
@@ -161,22 +175,50 @@ def validate(cfg: dict) -> dict:
     d["raw_slot_us"] = 0 if rs == "auto" else us(rs, "halow_network.raw_slot_duration_ms")
     if d["raw_slot_us"] and d["raw_slot_us"] < 620:
         raise ConfigError("halow_network.raw_slot_duration_ms must be 'auto' or >= 0.62")
-    co = cfg["coexistence"]
-    for sec in ("cross_layer", "coexistence"):
-        if not isinstance(cfg[sec]["enabled"], bool):
-            raise ConfigError(f"{sec}.enabled must be true or false")
+    co, xl = cfg["coexistence"], cfg["cross_layer"]
+    for sec, key in (("cross_layer", "enabled"), ("coexistence", "enabled"), ("cross_layer", "cooja_ctrl"),
+                     ("cross_layer", "tsch_blacklist"), ("cross_layer", "cross_layer_sync")):
+        if not isinstance(cfg[sec][key], bool):
+            raise ConfigError(f"{sec}.{key} must be true or false")
+    hs = t["hopping_sequence"]
+    if hs is not None:
+        if (not isinstance(hs, list) or not 1 <= len(hs) <= 16 or len(set(hs)) != len(hs)
+                or any(isinstance(c, bool) or not isinstance(c, int) or not 11 <= c <= 26 for c in hs)):
+            raise ConfigError("tsch_network.hopping_sequence must be null or 1..16 distinct channels in 11..26")
+    d["eb_period_ms"] = None
+    if t["eb_period_s"] is not None:
+        d["eb_period_ms"] = check_int(round(float(t["eb_period_s"]) * 1000), 100, 60_000,
+                                      "tsch_network.eb_period_s (ms)")
+    check_int(xl["hop_switch_lead_ms"], 200, 60_000, "cross_layer.hop_switch_lead_ms")
+    check_int(xl["sync_guard_us"], 0, 1_000_000, "cross_layer.sync_guard_us")
+    check_int(xl["sync_window_us"], 1000, 1_000_000, "cross_layer.sync_window_us")
+    check_int(xl["sync_max_wait_ms"], 0, 60_000, "cross_layer.sync_max_wait_ms")
+    d["cooja_ctrl"] = bool(xl["cooja_ctrl"] or xl["tsch_blacklist"] or xl["cross_layer_sync"])
+    d["tsch_blacklist"], d["sync"] = xl["tsch_blacklist"], xl["cross_layer_sync"]
+    if xl["tsch_blacklist"]:
+        if not (co["enabled"] and co["mode"] == "blacklist"):
+            raise ConfigError("cross_layer.tsch_blacklist needs coexistence.enabled with mode: blacklist")
+        if hs is None:
+            raise ConfigError("cross_layer.tsch_blacklist needs tsch_network.hopping_sequence")
     d["coexistence"] = None
     if co["enabled"]:
         model = {k: v for k, v in co.items()}
         model["seed"] = d["seed"] if co["seed"] is None else co["seed"]
         model.update(halow_bw_mhz=float(h["channel_mhz"]), beacon_interval_us=d["beacon_us"], tsch_clients=["cooja"])
+        if hs is not None and d["cooja_ctrl"]:
+            # closed loop: the model follows the hopping sequence and network time reported by the border router
+            if len(hs) != len(co["tsch_hopping_sequence"]):
+                raise ConfigError("tsch_network.hopping_sequence and coexistence.tsch_hopping_sequence must have the "
+                                  "same length (entry i of one is entry i of the other)")
+            model.update(closed_loop=True, tsch_radio_channels=list(hs))
         try:
             CoexistenceConfig.from_dict(model)
         except (CoexistenceConfigError, TypeError) as e:
             raise ConfigError(str(e)) from e
         d["coexistence"] = model
     # ns-3 telemetry is needed when the coexistence model takes HaLow activity from ns-3
-    d["ctrl"] = bool(cfg["cross_layer"]["enabled"] or (co["enabled"] and co["halow_activity"] == "ns3"))
+    # (and by the phase aligner, which needs the AP's beacon/RAW layout)
+    d["ctrl"] = bool(xl["enabled"] or (co["enabled"] and co["halow_activity"] == "ns3") or d["sync"])
     return d
 
 
@@ -291,8 +333,12 @@ def mote_xml(mote_id: int, x: float, y: float) -> str:
 
 
 def render_csc(name: str, cfg: dict, d: dict, motes: list[dict], broker: str, events_log: Path,
-               recv_timeout_ms: int) -> str:
-    t = cfg["tsch_network"]
+               recv_timeout_ms: int, firmware: Path) -> str:
+    t, xl = cfg["tsch_network"], cfg["cross_layer"]
+    ctrl_xml = ""
+    if d["cooja_ctrl"]:
+        ctrl_xml = (f"      <ctrl>true</ctrl>\n      <apply_blacklist>{str(d['tsch_blacklist']).lower()}</apply_blacklist>\n"
+                    f"      <hop_lead_ms>{xl['hop_switch_lead_ms']}</hop_lead_ms>\n")
     brs = [m for m in motes if m["role"] == "br"]
     nodes = [m for m in motes if m["role"] == "node"]
     br_xml = "".join(mote_xml(m["id"], m["x"], m["y"]) for m in brs)
@@ -319,14 +365,14 @@ def render_csc(name: str, cfg: dict, d: dict, motes: list[dict], broker: str, ev
     <motetype>
       org.contikios.cooja.contikimote.ContikiMoteType
       <description>TSCH RPL border router</description>
-      <source>{APPS}/border-router/border-router.c</source>
-      <commands>$(MAKE) -j$(CPUS) border-router.cooja TARGET=cooja</commands>
+      <source>{escape(str(firmware))}/border-router/border-router.c</source>
+      <commands>$(MAKE) -j$(CPUS) border-router.cooja TARGET=cooja CONTIKI={escape(str(CONTIKI))}</commands>
 {MOTE_INTERFACES}{br_xml}    </motetype>
     <motetype>
       org.contikios.cooja.contikimote.ContikiMoteType
       <description>TSCH UDP sender</description>
-      <source>{APPS}/tsch-udp-sender/tsch-udp-sender.c</source>
-      <commands>$(MAKE) -j$(CPUS) tsch-udp-sender.cooja TARGET=cooja</commands>
+      <source>{escape(str(firmware))}/tsch-udp-sender/tsch-udp-sender.c</source>
+      <commands>$(MAKE) -j$(CPUS) tsch-udp-sender.cooja TARGET=cooja CONTIKI={escape(str(CONTIKI))}</commands>
 {MOTE_INTERFACES}{node_xml}    </motetype>
   </simulation>
   <plugin>
@@ -338,7 +384,7 @@ def render_csc(name: str, cfg: dict, d: dict, motes: list[dict], broker: str, ev
       <br_mote_id>{",".join(str(m["id"]) for m in brs)}</br_mote_id>
       <events_log>{escape(str(events_log))}</events_log>
       <recv_timeout_ms>{recv_timeout_ms}</recv_timeout_ms>
-    </plugin_config>
+{ctrl_xml}    </plugin_config>
   </plugin>
 </simconf>
 """
@@ -352,11 +398,42 @@ def render_conf_h(cfg: dict, d: dict) -> str:
             f"#define APP_SEND_INTERVAL_MS {d['send_interval_ms']}\n"
             f"#define APP_PAYLOAD_LEN {t['payload_bytes']}\n"
             f"#define APP_TELEMETRY_INTERVAL_MS {d['telemetry_interval_ms']}\n"
-            "#endif\n")
+            + "".join(f"{line}\n" for line in conf_h_phase3c(cfg, d))
+            + "#endif\n")
 
 
-def generate(config: Path, out: Path, broker: str, overrides: list[str], recv_timeout_ms: int = 600000,
-             conf_h: Path = SCENARIO_CONF_H) -> dict:
+def conf_h_phase3c(cfg: dict, d: dict) -> list[str]:
+    """Phase 3C compile-time values; empty when the features are off (Phase 3B firmware unchanged)."""
+    t, xl = cfg["tsch_network"], cfg["cross_layer"]
+    out = []
+    if t["hopping_sequence"] is not None:
+        out.append("#define TSCH_CONF_DEFAULT_HOPPING_SEQUENCE (uint8_t[]){ "
+                   + ", ".join(str(c) for c in t["hopping_sequence"]) + " }")
+    if d["eb_period_ms"] is not None:
+        out.append(f"#define TSCH_CONF_EB_PERIOD ({d['eb_period_ms']} * CLOCK_SECOND / 1000)")
+        out.append(f"#define TSCH_CONF_MAX_EB_PERIOD ({d['eb_period_ms']} * CLOCK_SECOND / 1000)")
+    if d["cooja_ctrl"]:
+        out += ["#define HALOW_CTRL_CONF_ENABLED 1",
+                "#define TSCH_PACKET_CONF_EB_WITH_HOPPING_SEQUENCE 1",
+                f"#define HALOW_CTRL_CONF_SYNC {int(d['sync'])}",
+                f"#define HALOW_CTRL_CONF_SYNC_WINDOW_US {xl['sync_window_us']}",
+                f"#define HALOW_CTRL_CONF_SYNC_MAX_WAIT_MS {xl['sync_max_wait_ms']}"]
+    return out
+
+
+def write_firmware(out: Path, conf_text: str) -> tuple[Path, bool]:
+    """Copy contiki-side/apps into <run>/firmware (build outputs excluded) and write its scenario-conf.h."""
+    fw = out / FIRMWARE_DIR
+    shutil.copytree(APPS, fw, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("build", "scenario-conf.h", "*.o", "*.cooja"))
+    conf_h = fw / "scenario-conf.h"
+    changed = not conf_h.exists() or conf_h.read_text() != conf_text
+    if changed:
+        conf_h.write_text(conf_text)
+    return fw, changed
+
+
+def generate(config: Path, out: Path, broker: str, overrides: list[str], recv_timeout_ms: int = 600000) -> dict:
     raw = yaml.safe_load(config.read_text()) or {}
     cfg = merge(DEFAULTS, raw)
     for item in overrides:
@@ -380,8 +457,9 @@ def generate(config: Path, out: Path, broker: str, overrides: list[str], recv_ti
 
     out.mkdir(parents=True, exist_ok=True)
     out = out.resolve()
+    firmware, conf_changed = write_firmware(out, render_conf_h(cfg, d))
     (out / "sim.csc").write_text(render_csc(config.stem, cfg, d, motes, broker, out / "cooja_events.log",
-                                            recv_timeout_ms))
+                                            recv_timeout_ms, firmware))
     ns3_args = [f"--broker={broker}", "--name=ns3", f"--prefix={HALOW_PREFIX}", f"--apAddr={HALOW_AP}",
                 f"--recvTimeoutMs={recv_timeout_ms}", f"--tracePrefix={out / 'ns3'}", f"--statsJson={out / 'ns3_stats.json'}",
                 f"--numStas={n_sta}", f"--channelWidth={h['channel_mhz']}", f"--beaconUs={d['beacon_us']}",
@@ -389,33 +467,38 @@ def generate(config: Path, out: Path, broker: str, overrides: list[str], recv_ti
                 f"--distance={float(h['distance_m'])}", f"--subnets={subnets}", f"--RngRun={d['ns3_rng_run']}"]
     if d["ctrl"]:
         ns3_args.append("--ctrl=1")
+    if d["sync"]:
+        ns3_args.append("--beaconCtrl=1")
     (out / "ns3.args").write_text("\n".join(ns3_args) + "\n")
     broker_args = ["--bind", broker, "--clients", "cooja", "ns3", "--window-us", str(d["delta_us"]),
                    "--link-delay-us", str(d["link_us"]), "--end-us", str(d["sim_s"] * 1_000_000),
                    "--trace", str(out / "lockstep_trace.jsonl"), "--csv", str(out / "lockstep.csv"),
                    "--hello-timeout-ms", str(recv_timeout_ms), "--recv-timeout-ms", "120000"]
-    if d["ctrl"] or d["coexistence"]:
+    if d["ctrl"] or d["coexistence"] or d["cooja_ctrl"]:
         broker_args += ["--ctrl-trace", str(out / "ctrl_trace.jsonl")]
     if d["coexistence"]:
         (out / "coexistence.json").write_text(json.dumps(d["coexistence"], indent=2) + "\n")
         broker_args += ["--coexistence", str(out / "coexistence.json")]
+    if d["sync"]:
+        phase = {"targets": [[m["id"], m["sta"]] for m in brs], "client": "cooja",
+                 "guard_us": cfg["cross_layer"]["sync_guard_us"]}
+        (out / "phase_align.json").write_text(json.dumps(phase, indent=2) + "\n")
+        broker_args += ["--phase-align", str(out / "phase_align.json")]
     (out / "broker.args").write_text("\n".join(broker_args) + "\n")
     (out / "scenario.env").write_text(
         f"SIM_S={d['sim_s']}\nSEED={d['seed']}\nDELTA_US={d['delta_us']}\nLINK_US={d['link_us']}\n"
         f"NS3_RNG_RUN={d['ns3_rng_run']}\nNUM_BRS={b}\nNUM_NODES={t['num_nodes']}\nNUM_STAS={n_sta}\n"
-        f"CTRL_ENABLED={int(d['ctrl'])}\nCOEXISTENCE_ENABLED={int(bool(d['coexistence']))}\n")
+        f"CTRL_ENABLED={int(d['ctrl'])}\nCOEXISTENCE_ENABLED={int(bool(d['coexistence']))}\n"
+        f"COOJA_CTRL={int(d['cooja_ctrl'])}\nTSCH_BLACKLIST={int(d['tsch_blacklist'])}\n"
+        f"CROSS_LAYER_SYNC={int(d['sync'])}\nFIRMWARE_DIR={firmware}\n")
     resolved = {"config_file": str(config), "config": cfg, "derived": {**d, "subnets": subnets,
                                                                        "halow_prefix": HALOW_PREFIX, "motes": motes}}
     (out / "scenario.json").write_text(json.dumps(resolved, indent=2) + "\n")
-
-    conf_text = render_conf_h(cfg, d)
-    changed = not conf_h.exists() or conf_h.read_text() != conf_text
-    if changed:
-        conf_h.write_text(conf_text)
     return {"run_dir": str(out), "motes": len(motes), "border_routers": b, "nodes": t["num_nodes"],
             "stas": n_sta, "subnets": subnets, "max_hops": max(m["hops"] for m in motes),
-            "ctrl": d["ctrl"], "coexistence": bool(d["coexistence"]),
-            "contiki_conf_changed": changed, **{k: d[k] for k in ("sim_s", "delta_us", "link_us", "seed")}}
+            "ctrl": d["ctrl"], "coexistence": bool(d["coexistence"]), "cooja_ctrl": d["cooja_ctrl"],
+            "tsch_blacklist": d["tsch_blacklist"], "cross_layer_sync": d["sync"],
+            "firmware_dir": str(firmware), "contiki_conf_changed": conf_changed, **{k: d[k] for k in ("sim_s", "delta_us", "link_us", "seed")}}
 
 
 def main() -> int:

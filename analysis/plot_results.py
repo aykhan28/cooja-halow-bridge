@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Publication-quality figures from an experiment matrix (Phase 3B).
+"""Publication-quality figures from an experiment matrix (Phase 3B/3C).
 
     analysis/plot_results.py analysis/results_matrix.csv [--out docs/figures] [--configs default coexistence ...]
         [--labels default="Baseline" coexistence="Coexistence (PER)" ...] [--formats pdf png]
+        [--prefix closed_loop_] [--compare BASE:VARIANT[=TITLE] ...]
 
 Reads the summary CSV written by analysis/run_matrix.py and, for every successful run listed in it,
 <run_dir>/samples.json (per-packet latencies) and <run_dir>/analysis.json (per-node PDR and Energest). Samples of
@@ -14,6 +15,14 @@ numbers as CSV (the figures' table view):
                         AP echo time (0 ms in the lockstep model)
   fig_rtt_cdf           empirical CDF of the end-to-end RTT
   fig_node_energy_pdr   per-node radio duty cycle and echo PDR (mean over seeds, whiskers = min..max)
+
+With --compare (Phase 3C), one more figure contrasts feature-off and feature-on scenarios pairwise:
+
+  fig_closed_loop       for every BASE:VARIANT pair, the mean over seeds (bar) and every seed (dot) of echo PDR,
+                        packets dropped by the coexistence model, mean HaLow latency (uplink + downlink segments,
+                        bridge included) and mean end-to-end RTT; one panel per metric, each with its own axis
+
+--prefix is prepended to every output file name, so several matrices can share one figure directory.
 """
 from __future__ import annotations
 
@@ -73,10 +82,13 @@ def load(csv_path: Path, configs: list[str] | None) -> dict[str, list[dict]]:
     return {c: runs[c] for c in order if runs.get(c)}
 
 
+PREFIX = ""   # output file name prefix (--prefix)
+
+
 def save(fig, out: Path, name: str, formats: list[str]) -> list[str]:
     paths = []
     for fmt in formats:
-        p = out / f"{name}.{fmt}"
+        p = out / f"{PREFIX}{name}.{fmt}"
         fig.savefig(p, dpi=300 if fmt == "png" else None)
         paths.append(str(p))
     plt.close(fig)
@@ -84,7 +96,7 @@ def save(fig, out: Path, name: str, formats: list[str]) -> list[str]:
 
 
 def write_table(out: Path, name: str, header: list[str], rows: list[list]) -> str:
-    p = out / f"{name}.csv"
+    p = out / f"{PREFIX}{name}.csv"
     with open(p, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(header)
@@ -227,6 +239,70 @@ def fig_nodes(runs, labels, out, formats):
     return files
 
 
+# ------------------------------------------------------------------------------------------------ figure 4
+COMPARE_METRICS = [
+    ("echo_pdr", "Echo PDR (%)", lambda r: 100 * float(r["echo_pdr"])),
+    ("drop_interference", "Coexistence drops per run", lambda r: float(r["drop_interference"] or 0)),
+    ("halow_mean", "HaLow latency, mean (ms)",
+     lambda r: float(r["halow_uplink_mean_ms"]) + float(r["halow_downlink_mean_ms"])),
+    ("rtt_mean", "End-to-end RTT, mean (ms)", lambda r: float(r["rtt_mean_ms"])),
+]
+
+
+def _metric(row, fn):
+    try:
+        return fn(row)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def fig_compare(runs, pairs, labels, out, formats):
+    """Small multiples: one row per BASE:VARIANT pair, one column per metric (shared y within a column).
+    Bars = mean over seeds (off = categorical slot 1, on = slot 2), dots = individual seeds."""
+    pairs = [(b, v, t) for b, v, t in pairs if runs.get(b) and runs.get(v)]
+    if not pairs:
+        return []
+    cols = (SERIES[0], SERIES[1])
+    fig, axes = plt.subplots(len(pairs), len(COMPARE_METRICS), figsize=(7.2, 1.55 * len(pairs) + 0.7),
+                             sharey="col", squeeze=False)
+    table = []
+    for k, (key, title, fn) in enumerate(COMPARE_METRICS):
+        top = 0.0
+        for i, (base, var, ptitle) in enumerate(pairs):
+            ax = axes[i][k]
+            for j, cfg in enumerate((base, var)):
+                vals = [v for v in (_metric(r["row"], fn) for r in runs[cfg]) if v is not None]
+                if not vals:
+                    continue
+                mean = sum(vals) / len(vals)
+                top = max(top, max(vals), mean)
+                ax.bar(j, mean, width=0.62, color=cols[j], edgecolor="white", linewidth=1.0)
+                ax.scatter([j + 0.2] * len(vals), vals, s=8, color=TEXT2, zorder=3, linewidths=0)
+                ax.annotate(f"{mean:.0f}" if mean >= 10 else f"{mean:.1f}", (j - 0.06, max(vals + [mean])),
+                            xytext=(0, 2), textcoords="offset points", ha="center", va="bottom", fontsize=6.5,
+                            color=TEXT)
+                table.append([key, ptitle, "on" if j else "off", cfg, len(vals), round(mean, 3),
+                              round(min(vals), 3), round(max(vals), 3)])
+            ax.set_xticks([0, 1], ["off", "on"])
+            ax.set_xlim(-0.6, 1.6)
+            ax.grid(axis="x", visible=False)
+            ax.tick_params(axis="x", length=0)
+            if k == 0:
+                ax.set_ylabel(ptitle, fontsize=7.5, color=TEXT)
+            if i == 0:
+                ax.set_title(title, fontsize=7.5, loc="left", color=TEXT)
+        axes[0][k].set_ylim(0, top * 1.18 if top > 0 else 1)
+    fig.legend([plt.Rectangle((0, 0), 1, 1, color=c) for c in cols], ["Feature off (baseline)", "Feature on"],
+               ncol=2, loc="upper left", bbox_to_anchor=(0.01, 1.0), handlelength=1.0, frameon=False)
+    fig.text(0.99, 0.0, "bar = mean over seeds, dot = one seed", ha="right", va="bottom", fontsize=6.5,
+             color=TEXT2)
+    fig.tight_layout(rect=(0, 0.03, 1, 0.94), w_pad=1.0, h_pad=0.8)
+    files = save(fig, out, "fig_closed_loop", formats)
+    files.append(write_table(out, "fig_closed_loop", ["metric", "pair", "feature", "config", "runs", "mean", "min",
+                                                     "max"], table))
+    return files
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("csv", type=Path, help="summary CSV from analysis/run_matrix.py")
@@ -234,16 +310,33 @@ def main(argv=None) -> int:
     ap.add_argument("--configs", nargs="+", help="scenarios to plot, in this order (default: CSV order)")
     ap.add_argument("--labels", nargs="+", default=[], metavar="CONFIG=LABEL", help="display names")
     ap.add_argument("--formats", nargs="+", default=["pdf", "png"])
+    ap.add_argument("--prefix", default="", help="prefix for every output file name")
+    ap.add_argument("--compare", nargs="+", default=[], metavar="BASE:VARIANT[=TITLE]",
+                    help="feature-off:feature-on scenario pairs for fig_closed_loop")
     a = ap.parse_args(argv)
+    global PREFIX
+    PREFIX = a.prefix
     labels = dict(x.split("=", 1) for x in a.labels)
+    pairs = []
+    for item in a.compare:
+        spec, _, title = item.partition("=")
+        base, sep, var = spec.partition(":")
+        if not sep:
+            ap.error(f"--compare expects BASE:VARIANT[=TITLE], got {item!r}")
+        pairs.append((base, var, title or var))
     style()
-    runs = load(a.csv, a.configs)
+    configs = a.configs
+    if configs and pairs:
+        configs = list(dict.fromkeys(configs + [c for b, v, _ in pairs for c in (b, v)]))
+    runs = load(a.csv, configs)
     if not runs:
         print(json.dumps({"error": "no successful runs with samples in CSV"}))
         return 1
     a.out.mkdir(parents=True, exist_ok=True)
     files = fig_segments(runs, labels, a.out, a.formats) + fig_cdf(runs, labels, a.out, a.formats) \
         + fig_nodes(runs, labels, a.out, a.formats)
+    if pairs:
+        files += fig_compare(runs, pairs, labels, a.out, a.formats)
     print(json.dumps({"configs": {c: len(r) for c, r in runs.items()}, "files": files}))
     return 0
 

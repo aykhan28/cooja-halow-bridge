@@ -1,0 +1,48 @@
+# cooja-halow-bridge scenario: Phase 3C interference-aware channel blacklisting, closed inside Cooja.
+# closed_loop_baseline.yaml with coexistence.mode: blacklist and cross_layer.tsch_blacklist: true. When a TSCH
+# channel has collided with HaLow activity 3 times, the broker sends a channel_blacklist record to Cooja; the
+# lockstep plugin hands the new hopping sequence to the border router over SLIP, the border router switches the
+# whole cluster at a common TSCH network time (link-local announcement + hopping-sequence IE in EBs) and reports
+# the sequence it installed, which the coexistence model then uses.
+
+simulation:
+  duration_s: 120
+  delta_ms: 1.0
+  link_delay_ms: 1.0
+  seed: 1
+
+tsch_network:
+  num_nodes: 6
+  num_border_routers: 1
+  topology: star
+  star_radius_m: 30
+  slotframe_length: 3
+  traffic_interval_s: 2
+  payload_bytes: 24
+  telemetry_interval_s: 10
+  hopping_sequence: [11, 12, 13, 14, 15, 16, 17, 18]
+  eb_period_s: 1
+
+halow_network:
+  num_stas: 2
+  channel_mhz: 1
+  beacon_interval_ms: 102.4
+  dtim_period: 1
+  raw_groups: 1
+  raw_slot_duration_ms: auto
+
+cross_layer:
+  enabled: true
+  cooja_ctrl: true
+  tsch_blacklist: true
+
+coexistence:
+  enabled: true
+  mode: blacklist
+  halow_activity: ns3
+  halow_center_mhz: 906.5
+  tsch_hopping_sequence: [0, 8, 16, 20, 24, 32, 40, 48]
+  background_load: 0.5
+  per_overlap: 0.9
+  per_base: 0.0
+  blacklist_threshold: 3

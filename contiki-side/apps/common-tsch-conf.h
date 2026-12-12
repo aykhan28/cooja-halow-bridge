@@ -3,14 +3,19 @@
 #define COMMON_TSCH_CONF_H_
 
 #define IEEE802154_CONF_PANID 0x81a5
-/* Single channel for fast join in Cooja (same as tests/17-tun-rpl-br/02-...-tsch.csc) */
-#define TSCH_CONF_DEFAULT_HOPPING_SEQUENCE TSCH_HOPPING_SEQUENCE_1_1
-/* Optional scenario parameters written by scripts/generate_scenario.py (gitignored). The Contiki build tracks
- * header dependencies, so changing this file rebuilds every object that depends on it. */
+/* Optional scenario parameters written by scripts/generate_scenario.py into the run-private firmware copy
+ * (<run_dir>/firmware/scenario-conf.h, next to this file). The Contiki build tracks header dependencies, so
+ * changing that file rebuilds every object that depends on it. Without it, the defaults below apply. */
 #if defined(__has_include)
 #if __has_include("scenario-conf.h")
 #include "scenario-conf.h"
 #endif
+#endif
+
+/* Single channel for fast join in Cooja (same as tests/17-tun-rpl-br/02-...-tsch.csc), unless the scenario sets
+ * tsch_network.hopping_sequence (Phase 3C closed-loop channel blacklisting) */
+#ifndef TSCH_CONF_DEFAULT_HOPPING_SEQUENCE
+#define TSCH_CONF_DEFAULT_HOPPING_SEQUENCE TSCH_HOPPING_SEQUENCE_1_1
 #endif
 
 #ifndef TSCH_SCHEDULE_CONF_DEFAULT_LENGTH

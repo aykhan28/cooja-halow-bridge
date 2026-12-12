@@ -14,7 +14,10 @@ public final class Slip {
   public static final int END = 0xC0, ESC = 0xDB, ESC_END = 0xDC, ESC_ESC = 0xDD;
   public static final int MAX_FRAME = 4096;
 
-  public enum Kind { IPV6, PREFIX_REQUEST, CONFIG, DEBUG, TEXT }
+  public enum Kind { IPV6, PREFIX_REQUEST, CONFIG, DEBUG, BRIDGE_CTRL, TEXT }
+
+  /** Phase 3C bridge control frames ("#HB" + type), never IPv6 (first byte 0x6X). */
+  public static final byte[] CTRL_MAGIC = {'#', 'H', 'B'};
 
   private final ByteArrayOutputStream frame = new ByteArrayOutputStream();
   private final Consumer<byte[]> sink;
@@ -73,11 +76,21 @@ public final class Slip {
     if (f.length >= 2 && f[0] == '?' && f[1] == 'P') return Kind.PREFIX_REQUEST;
     if (f.length >= 1 && (f[0] == '!' || f[0] == '?')) return Kind.CONFIG;
     if (f.length >= 1 && f[0] == '\r') return Kind.DEBUG;
+    if (f.length >= 4 && f[0] == '#' && f[1] == 'H' && f[2] == 'B') return Kind.BRIDGE_CTRL;
     if (f.length >= 40 && (f[0] & 0xF0) == 0x60) {
       int plen = ((f[4] & 0xFF) << 8) | (f[5] & 0xFF);
       if (40 + plen == f.length) return Kind.IPV6;
     }
     return Kind.TEXT;
+  }
+
+  /** Bridge control frame "#HB" + type + payload (SLIP-encoded). */
+  public static byte[] ctrlFrame(char type, byte[] payload) {
+    byte[] r = new byte[4 + payload.length];
+    System.arraycopy(CTRL_MAGIC, 0, r, 0, 3);
+    r[3] = (byte) type;
+    System.arraycopy(payload, 0, r, 4, payload.length);
+    return encode(r);
   }
 
   /** tunslip6 '?P' reply: '!' 'P' + first 8 bytes of the prefix (SLIP-encoded). */

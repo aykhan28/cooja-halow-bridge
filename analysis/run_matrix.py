@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Experiment matrix runner (Phase 3B): every YAML scenario x every seed, sequentially, into one summary CSV.
+"""Experiment matrix runner (Phase 3B/3C): every YAML scenario x every seed, sequentially, into one summary CSV.
 
     analysis/run_matrix.py configs/default.yaml configs/coexistence.yaml --seeds 1 2 3 \
         [--duration-s 60] [--out logs/matrix-<ts>] [--csv analysis/results_matrix.csv] [--ns3 real|fake]
@@ -7,9 +7,14 @@
 
 For each (config, seed) the runner calls scripts/run_lockstep.sh into <out>/<config-stem>-s<seed>/ (console output
 goes to <run_dir>.out, never to the terminal), then analysis/analyze_lockstep.py with --samples, writing
-<run_dir>/analysis.json and <run_dir>/samples.json. Runs are sequential because the Contiki firmware is built
-from one generated scenario-conf.h per checkout. The summary CSV has one row per run; analysis/plot_results.py
-turns it into figures. Only short JSON progress lines are printed.
+<run_dir>/analysis.json and <run_dir>/samples.json. Every run builds its firmware from its own copy of the Contiki
+apps (<run_dir>/firmware, Phase 3C), so runs never share a generated header; they are sequential only to keep
+wall-clock measurements comparable. The summary CSV has one row per run; analysis/plot_results.py turns it into
+figures. Only short JSON progress lines are printed.
+
+Phase 3C columns: the closed-loop switches of the scenario, mean latencies (the HaLow segments are where RAW phase
+alignment acts), the coexistence model's overlapping TSCH frames, the number of hopping-sequence switches the
+border router reported, and the mean time senders held packets for phase alignment.
 """
 from __future__ import annotations
 
@@ -29,7 +34,10 @@ COLUMNS = ["config", "seed", "sim_s", "ok", "wall_s", "nodes", "border_routers",
            "tx_counted", "uplink_pdr", "echo_pdr", "rtt_median_ms", "rtt_p95_ms",
            "tsch_uplink_median_ms", "halow_uplink_median_ms", "ns3_echo_median_ms", "halow_downlink_median_ms",
            "tsch_downlink_median_ms", "radio_duty_cycle_mean", "radio_energy_mj_mean", "drift_ms",
-           "drop_interference", "blacklisted", "ctrl_received", "losses", "run_dir"]
+           "drop_interference", "blacklisted", "ctrl_received", "losses",
+           "cooja_ctrl", "tsch_blacklist", "cross_layer_sync", "rtt_mean_ms", "tsch_uplink_mean_ms",
+           "halow_uplink_mean_ms", "halow_downlink_mean_ms", "tsch_downlink_mean_ms", "coex_checked",
+           "coex_overlap", "hop_switches", "sync_held", "sync_hold_mean_ms", "run_dir"]
 
 SEGMENT_KEYS = {
     "tsch_uplink": "tsch_uplink(app_tx->br_slip)",
@@ -58,6 +66,8 @@ def summarize(config: Path, seed: int, run_dir: Path, ok: bool, wall_s: float, a
     row = {"config": config.stem, "seed": seed, "sim_s": gen.get("sim_s"), "ok": int(ok), "wall_s": round(wall_s, 1),
            "nodes": gen.get("nodes"), "border_routers": gen.get("border_routers"), "stas": gen.get("stas"),
            "ctrl": int(bool(gen.get("ctrl"))), "coexistence": int(bool(gen.get("coexistence"))),
+           "cooja_ctrl": int(bool(gen.get("cooja_ctrl"))), "tsch_blacklist": int(bool(gen.get("tsch_blacklist"))),
+           "cross_layer_sync": int(bool(gen.get("cross_layer_sync"))),
            "run_dir": str(run_dir.relative_to(ROOT) if run_dir.is_relative_to(ROOT) else run_dir)}
     if a:
         nodes = _get(a, "energy", "nodes", default={}) or {}
@@ -77,7 +87,30 @@ def summarize(config: Path, seed: int, run_dir: Path, ok: bool, wall_s: float, a
         })
         for short, long in SEGMENT_KEYS.items():
             row[f"{short}_median_ms"] = _get(a, "segments_ms", long, "median")
+            if short != "ns3_echo":
+                row[f"{short}_mean_ms"] = _get(a, "segments_ms", long, "mean")
+        row["rtt_mean_ms"] = _get(a, "rtt_ms", "sim_log", "mean")
+        per_ch = _get(a, "coexistence", "per_channel", default={}) or {}
+        if per_ch:
+            row["coex_checked"] = sum(v.get("frames", 0) for v in per_ch.values())
+            row["coex_overlap"] = sum(v.get("overlap", 0) for v in per_ch.values())
+        applied = _get(a, "coexistence", "applied")
+        if applied is not None:
+            row["hop_switches"] = sum(1 for e in applied if e.get("version"))
+    row.update(sync_holds(run_dir))
     return row
+
+
+def sync_holds(run_dir: Path) -> dict:
+    """Packets held for RAW phase alignment (APP SYNC lines of the Cooja log) and their mean hold time."""
+    log = run_dir / "cooja_events.log"
+    holds = []
+    if log.exists():
+        with open(log, errors="replace") as f:
+            for line in f:
+                if " SYNC seq=" in line and "hold_ms=" in line:
+                    holds.append(int(line.rsplit("hold_ms=", 1)[1].split()[0]))
+    return {"sync_held": len(holds), "sync_hold_mean_ms": round(sum(holds) / len(holds), 1) if holds else None}
 
 
 def run_one(config: Path, seed: int, run_dir: Path, args) -> dict:

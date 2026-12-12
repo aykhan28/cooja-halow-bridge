@@ -22,6 +22,12 @@
  * (node 0 = AP, k = STA k) that started in it. Received ADVANCE.ctrl records are logged as CTRL_RX events.
  * Without --ctrl the client's messages and logs are identical to Phase 3A.
  *
+ * Phase 3C: --beaconCtrl=1 (with --ctrl=1) also reports the AP's beacon timing for the broker's HaLow phase
+ * aligner. The TBTT is the time of the AP MAC's S1gBeaconBroadcasted trace (strictly periodic); the beacon airtime
+ * is the duration of the AP PHY transmission that starts within 2 ms of it. A "beacon_phase" CTRL record
+ * {tbtt_us, airtime_us} is sent for the first beacon and whenever the beacon phase (TBTT modulo the beacon
+ * interval) changes; airtime_us is omitted when no matching transmission was seen.
+ *
  *   ./build/scratch/halow_lockstep_bridge --broker=tcp://127.0.0.1:5555 --name=ns3 --prefix=fd01::/64 \
  *       --numStas=2 --subnets=fd00::/64@1,fd00:0:0:1::/64@2 --statsJson=ns3_stats.json
  */
@@ -267,11 +273,28 @@ RecordHalowTx (uint32_t node, Time start, Time duration)
     g_halowTx.push_back ({start.GetMicroSeconds (), duration.GetMicroSeconds (), node});
 }
 
+/* Phase 3C beacon telemetry */
+struct BeaconTx { int64_t start; int64_t dur; };
+static bool g_beaconCtrl = false;
+static std::vector<BeaconTx> g_beacons;   /* {tbtt, airtime or -1} not reported yet */
+static const int64_t kBeaconMatchUs = 2000;
+
+static void
+OnApBeacon (S1gBeaconHeader beacon, RPS::RawAssignment raw)
+{
+  g_beacons.push_back ({Simulator::Now ().GetMicroSeconds (), -1});
+}
+
 static void
 OnApPhyState (Time start, Time duration, WifiPhy::State state)
 {
   if (state == WifiPhy::TX)
-    RecordHalowTx (0, start, duration);
+    {
+      RecordHalowTx (0, start, duration);
+      if (g_beaconCtrl && !g_beacons.empty () && g_beacons.back ().dur < 0
+          && start.GetMicroSeconds () - g_beacons.back ().start < kBeaconMatchUs)
+        g_beacons.back ().dur = duration.GetMicroSeconds ();
+    }
 }
 
 /* Single STA: Phase 2 log format unchanged; several STAs: events carry " sta=<k>" */
@@ -565,6 +588,7 @@ main (int argc, char *argv[])
   uint32_t rawSlotUs = 0;
   int recvTimeoutMs = 30000;
   bool ctrl = false;
+  bool beaconCtrl = false;
 
   CommandLine cmd;
   cmd.AddValue ("broker", "Broker ZMQ endpoint (DEALER connects)", broker);
@@ -584,6 +608,7 @@ main (int argc, char *argv[])
   cmd.AddValue ("statsJson", "Per-STA MAC/PHY statistics JSON written at the end if non-empty", statsJson);
   cmd.AddValue ("recvTimeoutMs", "broker response timeout (ms)", recvTimeoutMs);
   cmd.AddValue ("ctrl", "Enable the cross-layer CTRL channel (HaLow TX telemetry to the broker)", ctrl);
+  cmd.AddValue ("beaconCtrl", "With --ctrl: report the AP beacon phase (beacon_phase CTRL records)", beaconCtrl);
   cmd.Parse (argc, argv);
 
   NS_ABORT_MSG_IF (numStas < 1 || numStas > 63, "--numStas must be 1..63 (one TIM block)");
@@ -813,9 +838,13 @@ main (int argc, char *argv[])
     apm->TraceConnectWithoutContext ("MacTxFinalDataFailed", MakeBoundCallback (&OnApDataFailed, true));
   }
   g_ctrl = ctrl;
+  g_beaconCtrl = ctrl && beaconCtrl;
   if (ctrl)
     PhyStateOf (apDev.Get (0)->GetObject<WifiNetDevice> ())
         ->TraceConnectWithoutContext ("State", MakeCallback (&OnApPhyState));
+  if (g_beaconCtrl)
+    apDev.Get (0)->GetObject<WifiNetDevice> ()->GetMac ()
+        ->TraceConnectWithoutContext ("S1gBeaconBroadcasted", MakeCallback (&OnApBeacon));
 
   if (!tracePrefix.empty ())
     {
@@ -849,7 +878,8 @@ main (int argc, char *argv[])
   ZSend (sock, "{\"body\":{\"name\":\"" + JsonEscape (name) + "\",\"prefixes\":[\"" + JsonEscape (prefix)
                    + "\"]," + (ctrl ? "\"caps\":[\"ctrl\"]," : "") + "\"proto\":2},\"type\":\"HELLO\"}");
 
-  uint64_t windows = 0, delivered = 0, sent = 0, nowMismatch = 0, ctrlTx = 0, ctrlRx = 0;
+  uint64_t windows = 0, delivered = 0, sent = 0, nowMismatch = 0, ctrlTx = 0, ctrlRx = 0, beaconsSeen = 0;
+  int64_t lastBeaconPhase = -1;
   std::string endReason = "timeout";
   int rc = 0;
   std::string raw_;
@@ -946,6 +976,28 @@ main (int argc, char *argv[])
                     + std::to_string (g_halowTx[i].node) + "]";
             }
           g_halowTx.swap (later);
+          /* beacon phase: a beacon is final once its airtime is known or the match window has passed */
+          std::vector<BeaconTx> waiting;
+          for (size_t i = 0; i < g_beacons.size (); ++i)
+            {
+              const BeaconTx &b = g_beacons[i];
+              if (b.dur < 0 && b.start + kBeaconMatchUs > (int64_t) until)
+                {
+                  waiting.push_back (b);
+                  continue;
+                }
+              int64_t ph = b.start % (int64_t) beaconUs;
+              if (beaconsSeen++ == 0 || ph != lastBeaconPhase)
+                {
+                  std::string air = b.dur >= 0 ? "\"airtime_us\":" + std::to_string (b.dur) + "," : "";
+                  ZSend (sock, "{\"body\":{\"data\":{" + air + "\"tbtt_us\":" + std::to_string (b.start)
+                                   + "},\"dst\":\"broker\",\"kind\":\"beacon_phase\",\"name\":\"" + JsonEscape (name)
+                                   + "\",\"t_us\":" + std::to_string (now) + "},\"type\":\"CTRL\"}");
+                  ++ctrlTx;
+                }
+              lastBeaconPhase = ph;
+            }
+          g_beacons.swap (waiting);
           if (!iv.empty ())
             {
               ZSend (sock, "{\"body\":{\"data\":{\"intervals\":[" + iv + "]},\"dst\":\"broker\",\"kind\":"

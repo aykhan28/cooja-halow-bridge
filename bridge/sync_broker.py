@@ -4,6 +4,7 @@
         --window-us 1000 --link-delay-us 1000 --end-us 60000000 \
         --trace logs/run-x/lockstep_trace.jsonl --csv logs/run-x/lockstep.csv \
         [--ctrl-trace logs/run-x/ctrl_trace.jsonl] [--coexistence logs/run-x/coexistence.json]
+        [--phase-align logs/run-x/phase_align.json]
 
 Algorithm (half-open windows [T, T+Δ)):
   1. All clients send HELLO{name, proto:2, prefixes}.
@@ -18,6 +19,9 @@ Algorithm (half-open windows [T, T+Δ)):
      window boundary in (t_us, sender, index) order and delivered in the next ADVANCE (`ctrl` list) to clients that
      announced caps:["ctrl"]; records addressed to "broker" feed the optional Sub-1 GHz coexistence model
      (bridge/interference.py), which may drop packets on their TSCH hop and emit channel-blacklist feedback.
+  7. Closed loop (Phase 3C): broker-addressed records also feed the optional HaLow phase aligner
+     (bridge/closed_loop.py), which turns the AP's beacon/RAW layout into `raw_phase` records for the TSCH client;
+     TSCH-side reports (tsch_hopping, br_status) close the coexistence loop.
 
 Routing/delivery logic lives in the socketless `LockstepCore` class (unit-tested); `run()` is the ZMQ ROUTER wrapper.
 """
@@ -35,11 +39,13 @@ from typing import Any, Iterable
 
 if __package__ in (None, ""):  # when run as `python bridge/sync_broker.py`
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from bridge.closed_loop import PhaseAligner, PhaseConfig
     from bridge.interference import CoexistenceConfig, CoexistenceModel
     from bridge.protocol import (BYE, CAP_CTRL, CTRL, CTRL_BROADCAST, CTRL_BROKER, HELLO, PROTO_VERSION, READY,
                                  Msg, ProtocolError, advance, bye, ipv6_endpoints, validate_ctrl_data,
                                  validate_ctrl_kind)
 else:
+    from .closed_loop import PhaseAligner, PhaseConfig
     from .interference import CoexistenceConfig, CoexistenceModel
     from .protocol import (BYE, CAP_CTRL, CTRL, CTRL_BROADCAST, CTRL_BROKER, HELLO, PROTO_VERSION, READY, Msg,
                            ProtocolError, advance, bye, ipv6_endpoints, validate_ctrl_data, validate_ctrl_kind)
@@ -88,7 +94,7 @@ class LockstepCore:
     """Socketless lockstep state machine: window counter, prefix routing, delayed batched delivery."""
 
     def __init__(self, window_us: int, link_delay_us: int, end_us: int,
-                 coexistence: CoexistenceModel | None = None):
+                 coexistence: CoexistenceModel | None = None, aligner: PhaseAligner | None = None):
         if window_us <= 0 or link_delay_us < 0 or end_us <= 0:
             raise ValueError("window_us > 0, link_delay_us >= 0, end_us > 0 required")
         self.window_us = window_us
@@ -101,6 +107,7 @@ class LockstepCore:
         self.stats = Stats()
         self.caps: dict[str, set[str]] = {}
         self.coexistence = coexistence
+        self.aligner = aligner
         self._ctrl_in: list[tuple[int, str, int, str, str, dict[str, Any]]] = []   # (t_us, src, idx, dst, kind, data)
         self._ctrl_idx: dict[str, int] = {}
         self._ctrl_out: dict[str, list[dict[str, Any]]] = {}
@@ -201,6 +208,8 @@ class LockstepCore:
                 self.stats.ctrl_to_broker += 1
                 if self.coexistence is not None:
                     self.coexistence.on_ctrl(rec)
+                if self.aligner is not None:
+                    self.aligner.on_ctrl(rec)
             elif dst == CTRL_BROADCAST:
                 self._queue_ctrl(rec, [c for c in self.clients if c != src])
             else:
@@ -270,6 +279,12 @@ class LockstepCore:
                     self.coexistence.cfg.tsch_clients), "kind": kind, "data": data}
                 self.events.append({"event": "ctrl", **rec})
                 self._queue_ctrl(rec, [c for c in self.coexistence.cfg.tsch_clients if c in self.clients])
+        if self.aligner is not None:
+            for kind, data in self.aligner.end_window(self.until_us):
+                rec = {"t_us": self.until_us - 1, "src_client": CTRL_BROKER, "dst": self.aligner.cfg.client,
+                       "kind": kind, "data": data}
+                self.events.append({"event": "ctrl", **rec})
+                self._queue_ctrl(rec, [self.aligner.cfg.client] if self.aligner.cfg.client in self.clients else [])
         self.t_us = self.until_us
         self.stats.windows += 1
         if self.finished:
@@ -311,13 +326,14 @@ class _Writers:
 def run(bind: str, clients: Iterable[str], window_us: int, link_delay_us: int, end_us: int,
         trace: Path | None = None, csv: Path | None = None, recv_timeout_ms: int = 30000,
         hello_timeout_ms: int | None = None, ctrl_trace: Path | None = None,
-        coexistence: CoexistenceConfig | None = None) -> dict[str, Any]:
+        coexistence: CoexistenceConfig | None = None, phase: PhaseConfig | None = None) -> dict[str, Any]:
     """ZMQ ROUTER loop. Returns: {"ok": bool, "reason": str, "stats": {...}, "t_us": int[, "coexistence": {...}]}."""
     import zmq
 
     expected = list(clients)
     model = CoexistenceModel(coexistence) if coexistence is not None and coexistence.enabled else None
-    core = LockstepCore(window_us, link_delay_us, end_us, coexistence=model)
+    aligner = PhaseAligner(phase) if phase is not None else None
+    core = LockstepCore(window_us, link_delay_us, end_us, coexistence=model, aligner=aligner)
     ctx = zmq.Context.instance()
     sock = ctx.socket(zmq.ROUTER)
     sock.setsockopt(zmq.LINGER, 1000)
@@ -392,6 +408,8 @@ def run(bind: str, clients: Iterable[str], window_us: int, link_delay_us: int, e
     result = {"ok": ok, "reason": reason, "t_us": core.t_us, "stats": core.stats.as_dict()}
     if model is not None:
         result["coexistence"] = model.summary()
+    if aligner is not None:
+        result["phase_align"] = aligner.summary()
     log.info("finished %s", result)
     return result
 
@@ -416,13 +434,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ctrl-trace", type=Path, help="CTRL routing / coexistence event log (JSONL)")
     ap.add_argument("--coexistence", type=Path,
                     help="Sub-1 GHz coexistence model configuration (JSON, see bridge/interference.py)")
+    ap.add_argument("--phase-align", type=Path,
+                    help="HaLow beacon/RAW phase alignment configuration (JSON, see bridge/closed_loop.py)")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
     coex = CoexistenceConfig.from_dict(json.loads(a.coexistence.read_text())) if a.coexistence else None
     r = run(a.bind, a.clients, a.window_us, a.link_delay_us, a.end_us, a.trace, a.csv, a.recv_timeout_ms,
-            a.hello_timeout_ms, a.ctrl_trace, coex)
+            a.hello_timeout_ms, a.ctrl_trace, coex,
+            PhaseConfig.from_dict(json.loads(a.phase_align.read_text())) if a.phase_align else None)
     print(json.dumps(r, ensure_ascii=False))
     return 0 if r["ok"] else 1
 
