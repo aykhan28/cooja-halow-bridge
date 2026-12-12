@@ -7,7 +7,9 @@ ns-3. Packets cross the two simulators as real IPv6 datagrams, and both simulato
 ZeroMQ broker, so a run is independent of host load, needs no root privileges, and is reproducible byte for byte for a
 given seed.
 
-> Status: v0.1.0, research prototype. One border router, three TSCH nodes, one 802.11ah AP and one STA.
+> Status: research prototype. v0.1.0: one border router, three TSCH nodes, one 802.11ah AP and one STA.
+> Phase 3A (main): scenarios from YAML, 1–8 border routers with separate IPv6 prefixes, 1–63 ghost STAs in RAW groups,
+> and per-node Energest / per-STA MAC telemetry.
 
 ## Architecture
 
@@ -56,6 +58,31 @@ artifacts (which is the motivation for lockstep), and the TSCH join time, hence 
 differs between the setups. In both, the losses are dominated by the 802.11ah downlink (plus a few TSCH downlink
 losses in real time): a reply that misses the sleeping STA's TIM/RAW opportunity is retried and dropped.
 
+### Multi-gateway scenario (Phase 3A)
+
+Both scenarios are generated from YAML (`configs/`), seed 1, Δ = L = 1 ms, 60 s virtual time. The baseline is the
+v0.1.0 network; the multi-gateway scenario has two TSCH clusters (5 nodes each on a 30 m grid, slotframe length 7),
+each with its own border router and IPv6 prefix, served by its own ghost STA in its own RAW group.
+
+| | `default.yaml` (1 BR, 3 nodes, 1 STA) | `multi_gw_10n.yaml` (2 BR, 10 nodes, 2 STA) |
+|---|---|---|
+| Uplink PDR | 17/17 | 80/80 |
+| End-to-end echo PDR | 14/17 | 78/80 (cluster 1: 42/42, cluster 2: 36/38) |
+| RTT median / p95 | 105.9 / 211.7 ms | 401.4 / 1461.9 ms |
+| Clock drift, late deliveries | 0.0 ms, 0 | 0.0 ms, 0 |
+| Reproducibility | identical to the v0.1.0 run (trace, ns-3 events, virtual CSV) | two runs byte-identical |
+| TSCH radio duty cycle per node | 10.1–53.2 % (median 15.9 %) | 4.5–11.5 % (median 5.7 %) |
+| HaLow STA: downlink retries / final failures | 26 / 3 | STA 1: 0 / 0, STA 2: 25 / 2 |
+| HaLow STA sleep ratio | 92.6 % | 85.1 %, 89.2 % |
+| Wall time | 28 s (includes the firmware rebuild for the new header) | 23–24 s |
+
+Every echo loss is a HaLow downlink final failure, and the STA counters match the end-to-end losses exactly.
+The longer slotframe (7 instead of 3) shares one minimal-schedule cell among more nodes, so the radio duty cycle
+drops while the TSCH segments dominate the RTT (uplink median 66 ms, p95 1.36 s). The 53 % duty cycle in the baseline
+is node 4, the two-hop node: it is associated to TSCH but has not joined RPL at 50 s and sends its first
+packet at 56 s (one of the 17). Cooja native motes model radio states but not MCU low-power modes, so energy is reported for the radio
+(CC2420-class currents from the scenario's `energy_model`).
+
 ### Δ sweep (Phase 2.5)
 
 `L = Δ`, seeds 1, 2, 3, 60 s virtual each (`analysis/sweep_delta.py`, per-run data in
@@ -85,7 +112,7 @@ sudo apt-get install build-essential python3-venv libzmq3-dev openjdk-21-jdk git
 
 # 1. This repository and its Python environment
 git clone https://github.com/aykhan28/cooja-halow-bridge.git && cd cooja-halow-bridge
-python3 -m venv .venv && .venv/bin/pip install pyzmq scapy pytest
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 # 2. Pinned third-party sources (cloned into third_party/, never committed)
 git clone https://github.com/contiki-ng/contiki-ng.git third_party/contiki-ng
@@ -103,26 +130,57 @@ scripts/fetch_deps.sh                                                # JeroMQ 0.
 scripts/build_cooja_lockstep.sh                                      # Cooja plugin + self-test
 
 # 4. Test and run
-.venv/bin/python -m pytest -q tests                                  # broker / protocol tests
-scripts/run_lockstep.sh 60 logs/run-a                                # broker + Cooja + ns-3, 60 s virtual
-SEED=1 scripts/run_lockstep.sh 60 logs/run-b
+.venv/bin/python -m pytest -q tests                                  # broker, protocol and generator tests
+scripts/run_lockstep.sh "" logs/run-a                                # configs/default.yaml: broker + Cooja + ns-3
+scripts/run_lockstep.sh "" logs/run-b
 .venv/bin/python analysis/analyze_lockstep.py logs/run-a --compare logs/run-b --pretty
+CONFIG=configs/multi_gw_10n.yaml scripts/run_lockstep.sh "" logs/run-multi
 ```
 
-`scripts/run_lockstep.sh` options (environment): `NS3=real|fake` (fake = Python echo client instead of ns-3),
-`SEED`, `DELTA_US`, `LINK_US`, `PORT`, `TIMEOUT_S`. The Δ sweep is `analysis/sweep_delta.py --deltas 0.5 1 2 5 --seeds 1 2 3`.
+`scripts/run_lockstep.sh [sim_s] [run_dir]` options (environment): `CONFIG` (YAML scenario, default
+`configs/default.yaml`), `NS3=real|fake` (fake = Python echo client instead of ns-3), `SEED`, `DELTA_US`, `LINK_US`
+(override the YAML values), `PORT`, `TIMEOUT_S`. The Δ sweep is `analysis/sweep_delta.py --deltas 0.5 1 2 5 --seeds 1 2 3`.
 The Phase 1B real-time pipeline is still available as `scripts/run_all.sh` (requires tshark and unprivileged user namespaces).
+
+## Scenario configuration
+
+One YAML file describes a run; `scripts/generate_scenario.py` renders it into the Cooja `.csc`, the ns-3 and broker
+arguments, a resolved `scenario.json`, and the Contiki compile-time header `contiki-side/apps/scenario-conf.h`.
+`scripts/run_lockstep.sh` calls it for every run, so no `.csc` or C++ constant is edited by hand.
+
+| Section | Keys |
+|---|---|
+| `simulation` | `duration_s`, `delta_ms`, `link_delay_ms` (Δ ≤ L enforced), `seed` (Cooja), `ns3_rng_run` |
+| `tsch_network` | `num_nodes`, `num_border_routers`, `topology` (`star`, `grid`, `random_disk`, `manual` + `positions`), `tx_range_m`, `interference_range_m`, `star_radius_m`, `grid_spacing_m`, `disk_radius_m`, `topology_seed`, `slotframe_length`, `traffic_interval_s`, `payload_bytes`, `telemetry_interval_s` |
+| `halow_network` | `num_stas`, `channel_mhz` (1, 2), `beacon_interval_ms`, `dtim_period`, `raw_groups`, `raw_slot_duration_ms` (`auto` or ms), `distance_m` |
+| `energy_model` | `voltage_v`, `current_ma` (`tx`, `listen`, `cpu`, `lpm`, `deep_lpm`) for the analysis |
+
+Border routers are motes 1..B and senders B+1..B+N. Senders are split into B contiguous clusters, each laid out
+around its border router, and clusters are placed further apart than the interference range, so each cluster is an
+independent TSCH network and RPL DODAG with its own prefix (`fd00::/64`, `fd00:0:0:1::/64`, ...). BR i is served by
+ghost STA ((i − 1) mod `num_stas`) + 1, whose MAC `02:00:00:00:HH:LL` gives it AID i. Topologies are checked for
+connectivity within `tx_range_m`; `random_disk` placements are deterministic for a given seed. Generate a scenario
+without running it:
+
+```bash
+.venv/bin/python scripts/generate_scenario.py configs/multi_gw_10n.yaml --out logs/gen-test \
+    --set tsch_network.topology=random_disk --set tsch_network.num_nodes=25
+```
+
+The generated header lives in the source tree and is rewritten only when a compile-time value changes, which keeps
+firmware rebuilds to scenario changes; run scenarios with different compile-time values sequentially, not in parallel.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
+| `configs/` | YAML scenarios: `default.yaml` (v0.1.0 baseline), `multi_gw_10n.yaml` (2 BR, 10 nodes, 2 STA) |
 | `bridge/` | `sync_broker.py` (lockstep broker, protocol v2), `protocol.py`, `fake_client.py` (discrete-event fake simulator), `tap_router.py` (Phase 1B host routing) |
 | `contiki-side/` | Contiki-NG applications, Cooja scenarios and the Java lockstep plugin ([README](contiki-side/README.md)) |
 | `ns3-side/` | ns-3 scenarios (`halow_lockstep_bridge.cc`, `halow_tap_bridge.cc`), fork patch and build shims ([README](ns3-side/README.md)) |
-| `scripts/` | build, dependency and run orchestration scripts |
+| `scripts/` | scenario generator (`generate_scenario.py`), build, dependency and run orchestration scripts |
 | `analysis/` | run analyzers, Δ sweep and committed results ([README](analysis/README.md)) |
-| `tests/` | pytest suite for the broker and protocol |
+| `tests/` | pytest suite for the broker, protocol and scenario generator |
 | `docs/` | architecture, lockstep design and measurement findings |
 
 ## Fixes to the ns-3-802.11ah fork

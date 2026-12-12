@@ -1,0 +1,27 @@
+# cooja-halow-bridge scenario: multi-gateway network.
+# 10 TSCH nodes in two clusters, each with its own border router (RPL root, IPv6 prefix), and each border router
+# served by its own 802.11ah ghost STA in two RAW groups. Unspecified keys take the defaults of default.yaml.
+
+simulation:
+  duration_s: 60
+  delta_ms: 1.0
+  link_delay_ms: 1.0
+  seed: 1
+
+tsch_network:
+  num_nodes: 10
+  num_border_routers: 2
+  topology: grid
+  grid_spacing_m: 30
+  slotframe_length: 7
+  traffic_interval_s: 5
+  payload_bytes: 24
+  telemetry_interval_s: 10
+
+halow_network:
+  num_stas: 2
+  channel_mhz: 1
+  beacon_interval_ms: 102.4
+  dtim_period: 1
+  raw_groups: 2
+  raw_slot_duration_ms: auto

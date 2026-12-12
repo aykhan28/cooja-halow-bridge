@@ -1,13 +1,15 @@
 /*
  * cooja-halow-bridge — TSCH + RPL UDP telemetry sender.
  *
- * After joining the network (TSCH + RPL), sends 24-byte timestamped telemetry
- * to APP_DEST_ADDR:APP_DEST_PORT every SEND_INTERVAL and logs the echo reply with RTT.
+ * After joining the network (TSCH + RPL), sends APP_PAYLOAD_LEN-byte timestamped telemetry
+ * to APP_DEST_ADDR:APP_DEST_PORT every APP_SEND_INTERVAL_MS and logs the echo reply with RTT.
+ * Every APP_TELEMETRY_INTERVAL_MS it also logs cumulative Energest times and TSCH/RPL state.
+ * Scenario values come from contiki-side/apps/scenario-conf.h (scripts/generate_scenario.py).
  *
- * Payload format (24 bytes, big-endian):
+ * Payload format (APP_PAYLOAD_LEN >= 24 bytes, big-endian; bytes after offset 24 are zero padding):
  *   0  magic   u32  0x484C5731 ("HLW1")
  *   4  node    u16  node_id
- *   6  len     u16  24
+ *   6  len     u16  APP_PAYLOAD_LEN
  *   8  seq     u32
  *   12 tx_us   u64  transmission time, node clock (clock_time -> us)
  *   20 asn     u32  TSCH ASN (ls4b), for clock drift analysis
@@ -15,14 +17,18 @@
  * Log lines:
  *   APP TX seq=<n> dst=<addr> t_ms=<ms> asn=<asn>
  *   APP RX echo seq=<n> from=<addr> rtt_ms=<ms>
+ *   APP ENERGEST t_ms=<ms> cpu=<t> lpm=<t> deep_lpm=<t> tx=<t> listen=<t> total=<t> second=<ticks per s>
+ *   APP TSCH t_ms=<ms> asn=<asn> assoc=<0|1> joined=<0|1> q=<packets in TSCH queues> tx_seq=<n> echo_rx=<n>
  */
 #include "contiki.h"
+#include <string.h>
 #include "net/routing/routing.h"
 #include "net/netstack.h"
 #include "net/ipv6/simple-udp.h"
 #include "net/ipv6/uiplib.h"
 #include "net/mac/tsch/tsch.h"
 #include "sys/node-id.h"
+#include "sys/energest.h"
 #include "sys/log.h"
 
 #define LOG_MODULE "APP"
@@ -35,12 +41,27 @@
 #define APP_DEST_PORT 9000
 #endif
 #define APP_LOCAL_PORT 8765
-#define SEND_INTERVAL (5 * CLOCK_SECOND)
-#define PAYLOAD_LEN 24
+#ifndef APP_SEND_INTERVAL_MS
+#define APP_SEND_INTERVAL_MS 5000
+#endif
+#ifndef APP_PAYLOAD_LEN
+#define APP_PAYLOAD_LEN 24
+#endif
+#ifndef APP_TELEMETRY_INTERVAL_MS
+#define APP_TELEMETRY_INTERVAL_MS 10000
+#endif
+#define SEND_INTERVAL ((clock_time_t)APP_SEND_INTERVAL_MS * CLOCK_SECOND / 1000)
+#define TELEMETRY_INTERVAL ((clock_time_t)APP_TELEMETRY_INTERVAL_MS * CLOCK_SECOND / 1000)
+#define PAYLOAD_LEN APP_PAYLOAD_LEN
+#define PAYLOAD_HDR_LEN 24
 #define PAYLOAD_MAGIC 0x484C5731UL
+#if PAYLOAD_LEN < PAYLOAD_HDR_LEN
+#error "APP_PAYLOAD_LEN must be at least 24 bytes"
+#endif
 
 static struct simple_udp_connection conn;
 static uip_ipaddr_t dest;
+static uint32_t seq, echo_rx;
 
 PROCESS(tsch_udp_sender_process, "TSCH UDP sender");
 AUTOSTART_PROCESSES(&tsch_udp_sender_process);
@@ -60,7 +81,7 @@ udp_rx_callback(struct simple_udp_connection *c,
                 const uip_ipaddr_t *receiver_addr, uint16_t receiver_port,
                 const uint8_t *data, uint16_t datalen)
 {
-  if(datalen < PAYLOAD_LEN || get_u32(data) != PAYLOAD_MAGIC) {
+  if(datalen < PAYLOAD_HDR_LEN || get_u32(data) != PAYLOAD_MAGIC) {
     LOG_WARN("RX unknown len=%u from=", datalen);
     LOG_WARN_6ADDR(sender_addr);
     LOG_WARN_("\n");
@@ -68,15 +89,36 @@ udp_rx_callback(struct simple_udp_connection *c,
   }
   uint64_t tx = ((uint64_t)get_u32(data + 12) << 32) | get_u32(data + 16);
   uint32_t rtt_ms = (uint32_t)((now_us() - tx) / 1000);
+  echo_rx++;
   LOG_INFO("RX echo seq=%lu from=", (unsigned long)get_u32(data + 8));
   LOG_INFO_6ADDR(sender_addr);
   LOG_INFO_(" rtt_ms=%lu\n", (unsigned long)rtt_ms);
 }
 
+static void
+log_telemetry(void)
+{
+  unsigned long t_ms = (unsigned long)(now_us() / 1000);
+  energest_flush();
+  LOG_INFO("ENERGEST t_ms=%lu cpu=%llu lpm=%llu deep_lpm=%llu tx=%llu listen=%llu total=%llu second=%llu\n",
+           t_ms,
+           (unsigned long long)energest_type_time(ENERGEST_TYPE_CPU),
+           (unsigned long long)energest_type_time(ENERGEST_TYPE_LPM),
+           (unsigned long long)energest_type_time(ENERGEST_TYPE_DEEP_LPM),
+           (unsigned long long)energest_type_time(ENERGEST_TYPE_TRANSMIT),
+           (unsigned long long)energest_type_time(ENERGEST_TYPE_LISTEN),
+           (unsigned long long)ENERGEST_GET_TOTAL_TIME(),
+           (unsigned long long)ENERGEST_SECOND);
+  LOG_INFO("TSCH t_ms=%lu asn=%lu assoc=%u joined=%u q=%d tx_seq=%lu echo_rx=%lu\n",
+           t_ms, (unsigned long)tsch_current_asn.ls4b, (unsigned)tsch_is_associated,
+           (unsigned)NETSTACK_ROUTING.node_is_reachable(), tsch_queue_global_packet_count(),
+           (unsigned long)seq, (unsigned long)echo_rx);
+}
+
 PROCESS_THREAD(tsch_udp_sender_process, ev, data)
 {
   static struct etimer periodic;
-  static uint32_t seq;
+  static struct etimer telemetry;
   static uint8_t buf[PAYLOAD_LEN];
 
   PROCESS_BEGIN();
@@ -89,8 +131,17 @@ PROCESS_THREAD(tsch_udp_sender_process, ev, data)
   LOG_INFO("START node=%u dest=%s port=%u\n", node_id, APP_DEST_ADDR, APP_DEST_PORT);
 
   etimer_set(&periodic, SEND_INTERVAL);
+  etimer_set(&telemetry, TELEMETRY_INTERVAL);
   while(1) {
-    PROCESS_WAIT_EVENT_UNTIL(etimer_expired(&periodic));
+    PROCESS_WAIT_EVENT_UNTIL(ev == PROCESS_EVENT_TIMER);
+    if(data == &telemetry) {
+      etimer_reset(&telemetry);
+      log_telemetry();
+      continue;
+    }
+    if(data != &periodic) {
+      continue;
+    }
     etimer_reset(&periodic);
 
     if(!NETSTACK_ROUTING.node_is_reachable()) {
@@ -108,6 +159,7 @@ PROCESS_THREAD(tsch_udp_sender_process, ev, data)
     put_u32(buf + 12, (uint32_t)(t >> 32));
     put_u32(buf + 16, (uint32_t)t);
     put_u32(buf + 20, asn);
+    memset(buf + PAYLOAD_HDR_LEN, 0, PAYLOAD_LEN - PAYLOAD_HDR_LEN);
     simple_udp_sendto(&conn, buf, PAYLOAD_LEN, &dest);
     LOG_INFO("TX seq=%lu dst=%s t_ms=%lu asn=%lu\n", (unsigned long)seq, APP_DEST_ADDR,
              (unsigned long)(t / 1000), (unsigned long)asn);

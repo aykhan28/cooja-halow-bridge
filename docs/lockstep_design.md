@@ -160,6 +160,7 @@ continuous timers on Cooja motes, the gain is limited; measure with fixed Δ fir
 | 2.4b ✅ | Acceptance (seed=1 ×2, seed=2) | uplink PDR 17/17, echo 14/17 (losses on halow_downlink), RTT med 106 / p95 212 ms; **clock drift 0.0 ms** (scheduled t_rx − actual = 0 µs across 31 injections, 60 000 windows on all 3 sides, end 60 000 000 µs); **two seed=1 runs: delivery trace, Cooja events, ns-3 events, virtual csv byte-for-byte identical**; seed=2 differs on all four |
 | 2.5 ✅ | Δ sweep Δ = L ∈ {0.5, 1, 2, 5} ms × seeds {1, 2, 3}, 60 s virtual (`analysis/sweep_delta.py`) | 12/12 runs OK, clock drift 0.0 ms and 0 late deliveries in every run; loop speed-up 2.1× / 3.8× / 6.7× / 12.7× real time; results in `analysis/results_delta_sweep.{csv,md}` |
 | 2.6 | pcap beacon serialization patch, larger topologies, event-driven skip-ahead (§7) | open |
+| 3A ✅ | YAML scenario generator (`configs/`, `scripts/generate_scenario.py`), multi-BR Cooja plugin, 1..63 ghost STAs with RAW groups / DTIM / slot duration, Energest + TSCH telemetry, per-STA MAC/PHY JSON | baseline identical to v0.1.0; 2 BR + 10 nodes + 2 STA: uplink 80/80, echo 78/80, drift 0.0 ms, two runs byte-identical |
 
 ## 9. Verified Source Locations and Risks
 
@@ -229,3 +230,31 @@ Cooja main loop `Simulation.java:200-281`, no `EventQueue` peek; ns-3 `DefaultSi
 - **Reproducibility check:** the Δ = 1 ms, seed = 1 run of the sweep (after the English translation of all sources) is
   byte-identical in trace, Cooja events, ns-3 events and virtual CSV to the Phase 2.4 acceptance run, so the
   translation changed no behavior.
+
+### Phase 3A findings (scenario engine, multi-STA, telemetry)
+
+- **Generator equivalence:** `configs/default.yaml` renders the same Cooja network as the Phase 2 template (mote ids,
+  positions, radio medium, plugin configuration), and ns-3 receives the Phase 2 defaults. The seed = 1 run is
+  byte-identical to the v0.1.0 run in the delivery trace, the ns-3 events and the virtual CSV; the Cooja event log
+  differs only by the new `APP ENERGEST` / `APP TSCH` lines. The telemetry does not perturb the simulation. A 10 s
+  fake-Cooja run against the multi-STA ns-3 binary is byte-identical to the Phase 2.2 run.
+- **Multiple border routers:** one Cooja client announces all BR prefixes in `HELLO`; the broker needs no change
+  (longest-prefix routing already supported several prefixes per client). The plugin answers each BR's `?P` with its
+  own prefix and injects deliveries by destination prefix.
+- **Multiple ghost STAs:** packets from the broker are sent by the STA that serves their source subnet. The first
+  attempt routed further subnets with network routes via the STA link-local address; the AP then answered from
+  `fe80::` (in this ns-3 version, non-default routes select the source address from the gateway), BR 2 received the
+  echoes but RPL did not forward them (echo 0/38 in cluster 2). Using an on-link global next hop (EUI-64 of the STA in
+  the AP prefix, PERMANENT ND entry) fixed it.
+- **Multi-gateway result (seed 1, 60 s):** uplink 80/80, echo 78/80; both losses are HaLow downlink final failures of
+  STA 2 (25 retries, 2 final failures), matching the per-STA counters. RTT median 401 ms / p95 1.46 s, dominated by
+  TSCH (uplink median 66 ms, p95 1.36 s; downlink median 70 ms, p95 0.81 s) with slotframe length 7 and five nodes per
+  shared cell; HaLow uplink median 4.9 ms, p95 50 ms (each STA owns half of the beacon interval as RAW slot).
+- **Energy:** Cooja native motes account radio TRANSMIT/LISTEN in Energest, but not MCU low-power modes (CPU equals the
+  total time, LPM stays 0); the analysis therefore reports radio duty cycle and radio energy and flags the MCU part.
+  Radio duty cycle per node: baseline 10.1–53.2 %, multi-gateway 4.5–11.5 %. The 53.2 % node is node 4 (two hops),
+  associated to TSCH but not yet joined to RPL at 50 s; its first packet leaves at 56 s, so it contributes one of the
+  17 baseline packets.
+- **Parameter check:** a 3-STA, 2 MHz, DTIM 3, two-RAW-group, 20.42 ms slot, 64-byte payload, slotframe 17 scenario
+  ran with all values applied (650 kbit/s MCS, RAW layout `1-2x2;3-3x1`, 112-byte IPv6 packets, drift 0.0 ms). The
+  STA without a border router only associates and sleeps.

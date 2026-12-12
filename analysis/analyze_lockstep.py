@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 2.4 lockstep run analysis (output of scripts/run_lockstep.sh).
+"""Lockstep run analysis (output of scripts/run_lockstep.sh): PDR, RTT, clock drift, energy, HaLow MAC stats.
 
     analysis/analyze_lockstep.py <run_dir> [--compare <run_dir2>] [--pretty]
 
@@ -9,9 +9,13 @@ Inputs (all virtual-timestamped; wall clock appears only in lockstep.csv):
   lockstep_trace.jsonl  broker delivery trace {to, t_tx_us, t_rx_us, src, dst, data_hex, ...}
   lockstep.csv          per-window: t_us, until_us, wall_ns, n_deliver_total
   broker.log            last line: broker result JSON
+  scenario.json         (Phase 3A) resolved scenario: mote roles/clusters and the energy model
+  ns3_stats.json        (Phase 3A) per-STA MAC/PHY statistics from halow_lockstep_bridge
 
 Output: single JSON — PDR (uplink/echo), end-to-end RTT distribution, segment delays, loss classification,
-clock drift (difference between scheduled t_rx and actual injection time; window boundary equality), determinism digests.
+clock drift (difference between scheduled t_rx and actual injection time; window boundary equality), determinism digests,
+per-cluster PDR, per-node Energest energy and radio duty cycle (last cumulative APP ENERGEST line of each node), and the
+ghost-STA MAC/PHY statistics (TX/RX packets, retries, sleep time).
 """
 from __future__ import annotations
 
@@ -30,6 +34,8 @@ RE_BRIDGE = re.compile(r"^BRIDGE t_us=(\d+) (\w+)(.*)$")
 RE_NS3 = re.compile(r"^NS3 t=(\d+)\.(\d{6}) (\w+)(.*)$")
 RE_KV = re.compile(r"(\w+)=(\"[^\"]*\"|\S+)")
 TAIL_US = 3_000_000  # transmissions this close to run end count as "incomplete", not lost
+DEFAULT_ENERGY_MODEL = {"voltage_v": 3.0,
+                        "current_ma": {"tx": 17.4, "listen": 18.8, "cpu": 1.8, "lpm": 0.0545, "deep_lpm": 0.0001}}
 
 
 def kv(s: str) -> dict[str, str]:
@@ -83,13 +89,39 @@ def digests(run: Path) -> dict[str, str | None]:
     }
 
 
+def energy(energest: dict[int, dict[str, str]], model: dict) -> dict:
+    """Per-node energy from cumulative Energest ticks. Cooja native motes model radio states (TRANSMIT/LISTEN) but not
+    MCU low-power modes (LPM stays 0, CPU equals the total time), so radio energy is reported separately."""
+    v, cur = float(model["voltage_v"]), model["current_ma"]
+    nodes = {}
+    for n, d in sorted(energest.items()):
+        sec = int(d["second"])
+        t = {k: int(d[k]) / sec for k in ("cpu", "lpm", "deep_lpm", "tx", "listen", "total")}
+        if t["total"] <= 0:
+            continue
+        radio_mj = v * (cur["tx"] * t["tx"] + cur["listen"] * t["listen"])
+        mcu_mj = v * (cur["cpu"] * t["cpu"] + cur["lpm"] * t["lpm"] + cur["deep_lpm"] * t["deep_lpm"])
+        nodes[n] = {"t_s": round(t["total"], 3), "tx_s": round(t["tx"], 4), "listen_s": round(t["listen"], 4),
+                    "radio_duty_cycle": round((t["tx"] + t["listen"]) / t["total"], 5),
+                    "tx_ratio": round(t["tx"] / t["total"], 5), "listen_ratio": round(t["listen"] / t["total"], 5),
+                    "radio_energy_mj": round(radio_mj, 3), "mcu_energy_mj": round(mcu_mj, 3),
+                    "avg_radio_current_ma": round(radio_mj / v / t["total"], 4)}
+    dc = [x["radio_duty_cycle"] for x in nodes.values()]
+    mcu_modeled = any(int(d["lpm"]) + int(d["deep_lpm"]) > 0 for d in energest.values())
+    return {"model": model, "mcu_low_power_modeled": mcu_modeled, "nodes": nodes,
+            "radio_duty_cycle": dist(dc), "radio_energy_mj": dist([x["radio_energy_mj"] for x in nodes.values()])}
+
+
 def analyze(run: Path) -> dict:
     params = kv((run / "params.txt").read_text()) if (run / "params.txt").exists() else {}
+    scen = json.loads((run / "scenario.json").read_text()) if (run / "scenario.json").exists() else None
+    cluster_of = {m["id"]: m["cluster"] for m in scen["derived"]["motes"]} if scen else {}
     link_us = int(params.get("link_us", 1000))
     sim_end_us = int(params.get("sim_s", 60)) * 1_000_000
 
     # ---- Cooja
     app_tx, app_rx, app_rtt_ms = {}, {}, {}
+    energest, tsch_state = {}, {}
     br_tx, br_inj = {}, {}
     inj_by_key_cooja = defaultdict(list)  # (t_us, src, dst) -> actual injection
     bridge_summary = {}
@@ -102,6 +134,10 @@ def analyze(run: Path) -> dict:
                 d = kv(msg)
                 app_rx[(node, int(d["seq"]))] = t
                 app_rtt_ms[(node, int(d["seq"]))] = int(d["rtt_ms"])
+            elif "] ENERGEST t_ms=" in msg:
+                energest[node] = kv(msg.split("] ", 1)[1])
+            elif "] TSCH t_ms=" in msg:
+                tsch_state[node] = {k: int(v) for k, v in kv(msg.split("] ", 1)[1]).items()}
         elif m := RE_BRIDGE.match(line):
             t, ev, d = int(m[1]), m[2], kv(m[3])
             if ev == "SUMMARY":
@@ -203,6 +239,13 @@ def analyze(run: Path) -> dict:
         ks = [k for k in counted if k[0] == n]
         per_node[n] = {"tx": len(ks), "uplink_at_ap": sum(k in ap_rx for k in ks), "echo_rx": sum(k in app_rx for k in ks)}
 
+    per_cluster = {}
+    for c in sorted(set(cluster_of.values())):
+        ks = [k for k in counted if cluster_of.get(k[0]) == c]
+        per_cluster[c] = {"tx": len(ks), "uplink_at_ap": sum(k in ap_rx for k in ks),
+                          "echo_rx": sum(k in app_rx for k in ks)}
+    stas = json.loads((run / "ns3_stats.json").read_text()) if (run / "ns3_stats.json").exists() else None
+
     def seg(a, b):
         return dist([(b[k] - a[k]) / 1000 for k in a if k in b])
 
@@ -219,6 +262,7 @@ def analyze(run: Path) -> dict:
             "echo_rx": sum(k in app_rx for k in counted),
             "echo_pdr": round(sum(k in app_rx for k in counted) / len(counted), 4) if counted else None,
             "per_node": per_node,
+            "per_cluster": per_cluster,
         },
         "rtt_ms": {"sim_log": dist(rtt_sim), "app_reported": dist([app_rtt_ms[k] for k in complete])},
         "segments_ms": {
@@ -235,6 +279,9 @@ def analyze(run: Path) -> dict:
         "bridge": {k: bridge_summary.get(k) for k in ("sent", "injected", "prefix_replies", "text_frames",
                                                        "deferred", "slip_overflow")},
         "broker": broker.get("stats", broker),
+        "energy": energy(energest, (scen or {}).get("config", {}).get("energy_model", DEFAULT_ENERGY_MODEL)),
+        "tsch_last": {n: tsch_state[n] for n in sorted(tsch_state)},
+        "halow_stas": stas,
         "digests": digests(run),
     }
 

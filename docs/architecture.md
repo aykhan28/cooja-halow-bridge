@@ -75,7 +75,9 @@ Long logs are summarized by the scripts in `analysis/`, which print short JSON r
 - **Phase 1A:** `third_party/` cloning + Python 3.12/GCC 13 build patches. ✅
 - **Phase 1B:** RealTime + TapBridge MVP, TSCH UDP → 802.11ah RAW → AP echo end-to-end. ✅ (see §7)
 - **Phase 2:** ZeroMQ lockstep, Cooja and ns-3 clients (design: [lockstep_design.md](lockstep_design.md)).
-- **Phase 3:** RAW/TWT parameter sweep, analysis, and reporting.
+- **Phase 3:** RAW/TWT parameter sweep, analysis, and reporting. Phase 3A (done): YAML scenario generator,
+  multiple border routers and ghost STAs, RAW/DTIM parameters, Energest and per-STA MAC/PHY telemetry
+  (findings in `docs/lockstep_design.md`, "Phase 3A findings").
 
 ## 7. Phase 1B: Implementation and Measurement Findings
 

@@ -37,6 +37,11 @@ import org.zeromq.ZMQ;
  * ADVANCE → Cooja virtual clock advances in lockstep with the broker.
  *
  * <p>.csc configuration (plugin_config): broker, name, prefix, br_mote_id, events_log, recv_timeout_ms.
+ *
+ * <p>Phase 3A: several border routers are supported. {@code br_mote_id} and {@code prefix} then hold
+ * comma-separated lists of equal length; BR i answers '?P' with prefix i, every prefix is announced in
+ * HELLO, and a delivery is injected into the BR whose prefix matches the IPv6 destination (longest match).
+ * With more than one BR, the TX/INJECT/PREFIX_REPLY event lines carry a trailing {@code br=<mote id>}.
  */
 @ClassDescription("HaLow lockstep bridge")
 @PluginType(PluginType.PType.SIM_CONTROL_PLUGIN)
@@ -47,23 +52,55 @@ public class LockstepBridgePlugin implements Plugin {
   private String broker = "tcp://127.0.0.1:5555";
   private String name = "cooja";
   private String prefix = "fd00::/64";
-  private int brMoteId = 1;
+  private String brMoteIds = "1";
   private String eventsLog = "";
   private int recvTimeoutMs = 30000;
 
   private ZContext ctx;
   private ZMQ.Socket sock;
-  private SerialPort brSerial;
-  private Slip slip;
   private BufferedWriter events;
   private SimEventCentral.LogOutputListener logListener;
-  private byte[] prefixBytes;
+
+  /** One border router: its mote, serial line, SLIP decoder and the IPv6 prefix it serves. */
+  private static final class Br {
+    final int moteId;
+    final String prefix;
+    final byte[] prefixBytes;
+    final int prefixLen;
+    SerialPort serial;
+    Slip slip;
+
+    Br(int moteId, String prefix) {
+      this.moteId = moteId;
+      this.prefix = prefix;
+      String[] parts = prefix.split("/");
+      try {
+        this.prefixBytes = InetAddress.getByName(parts[0]).getAddress();
+      } catch (IOException e) {
+        throw new IllegalArgumentException("invalid prefix: " + prefix, e);
+      }
+      this.prefixLen = parts.length > 1 ? Integer.parseInt(parts[1]) : 64;
+      if (prefixBytes.length != 16 || prefixLen < 0 || prefixLen > 128) {
+        throw new IllegalArgumentException("invalid IPv6 prefix: " + prefix);
+      }
+    }
+
+    boolean matches(byte[] addr, int off) {
+      for (int bit = 0; bit < prefixLen; bit++) {
+        int mask = 0x80 >> (bit & 7);
+        if ((addr[off + (bit >> 3)] & mask) != (prefixBytes[bit >> 3] & mask)) return false;
+      }
+      return true;
+    }
+  }
+
+  private final List<Br> brs = new ArrayList<>();
 
   private record Pending(long tUs, byte[] data) {}
 
   private final List<Pending> outbox = new ArrayList<>();
   private boolean helloSent;
-  private long windows, sent, injected, prefixReplies, textFrames, configFrames, deferred;
+  private long windows, sent, injected, prefixReplies, textFrames, configFrames, deferred, unroutable;
 
   private final TimeEvent barrier = new TimeEvent() {
     @Override
@@ -95,7 +132,7 @@ public class LockstepBridgePlugin implements Plugin {
         case "broker" -> broker = v;
         case "name" -> name = v;
         case "prefix" -> prefix = v;
-        case "br_mote_id" -> brMoteId = Integer.parseInt(v);
+        case "br_mote_id" -> brMoteIds = v;
         case "events_log" -> eventsLog = v;
         case "recv_timeout_ms" -> recvTimeoutMs = Integer.parseInt(v);
         default -> logger.warn("Unknown configuration key: {}", e.getName());
@@ -110,7 +147,7 @@ public class LockstepBridgePlugin implements Plugin {
     l.add(new Element("broker").setText(broker));
     l.add(new Element("name").setText(name));
     l.add(new Element("prefix").setText(prefix));
-    l.add(new Element("br_mote_id").setText(String.valueOf(brMoteId)));
+    l.add(new Element("br_mote_id").setText(brMoteIds));
     l.add(new Element("events_log").setText(eventsLog));
     l.add(new Element("recv_timeout_ms").setText(String.valueOf(recvTimeoutMs)));
     return l;
@@ -118,18 +155,22 @@ public class LockstepBridgePlugin implements Plugin {
 
   @Override
   public void startPlugin() {
-    try {
-      prefixBytes = InetAddress.getByName(prefix.split("/")[0]).getAddress();
-    } catch (IOException e) {
-      throw new IllegalArgumentException("invalid prefix: " + prefix, e);
+    String[] ids = brMoteIds.split(",");
+    String[] prefixes = prefix.split(",");
+    if (ids.length != prefixes.length) {
+      throw new IllegalArgumentException("br_mote_id and prefix lists differ in length: " + brMoteIds + " / " + prefix);
     }
-    Mote br = sim.getMoteWithID(brMoteId);
-    if (br == null || !(br.getInterfaces().getLog() instanceof SerialPort sp)) {
-      throw new IllegalStateException("BR mote " + brMoteId + " not found or has no serial port");
+    for (int i = 0; i < ids.length; i++) {
+      var b = new Br(Integer.parseInt(ids[i].trim()), prefixes[i].trim());
+      Mote m = sim.getMoteWithID(b.moteId);
+      if (m == null || !(m.getInterfaces().getLog() instanceof SerialPort sp)) {
+        throw new IllegalStateException("BR mote " + b.moteId + " not found or has no serial port");
+      }
+      b.serial = sp;
+      b.slip = new Slip(f -> onFrame(b, f));
+      sp.getSerialDataTriggers().addTrigger(this, (op, x) -> b.slip.feed(x));
+      brs.add(b);
     }
-    brSerial = sp;
-    slip = new Slip(this::onFrame);
-    brSerial.getSerialDataTriggers().addTrigger(this, (op, b) -> slip.feed(b));
 
     if (!eventsLog.isEmpty()) {
       try {
@@ -146,14 +187,16 @@ public class LockstepBridgePlugin implements Plugin {
     sock.setLinger(0);
     sock.setReceiveTimeOut(recvTimeoutMs);
     sock.connect(broker);
-    logger.info("Lockstep: broker={} name={} prefix={} br={}", broker, name, prefix, brMoteId);
+    logger.info("Lockstep: broker={} name={} prefix={} br={}", broker, name, prefix, brMoteIds);
     // First barrier at t=0 (must be scheduled on the simulation thread): HELLO + first ADVANCE
     sim.invokeSimulationThread(() -> sim.scheduleEvent(barrier, sim.getSimulationTime()));
   }
 
   @Override
   public void closePlugin() {
-    if (brSerial != null) brSerial.getSerialDataTriggers().deleteTriggers(this);
+    for (var b : brs) {
+      if (b.serial != null) b.serial.getSerialDataTriggers().deleteTriggers(this);
+    }
     if (logListener != null) sim.getEventCentral().removeLogOutputListener(logListener);
     closeEvents();
     if (ctx != null) ctx.close();
@@ -161,18 +204,18 @@ public class LockstepBridgePlugin implements Plugin {
   }
 
   // ------------------------------------------------------------------ BR → broker
-  private void onFrame(byte[] f) {
+  private void onFrame(Br br, byte[] f) {
     long now = sim.getSimulationTime();
     switch (Slip.classify(f)) {
       case PREFIX_REQUEST -> {
         // Role of tunslip6; answered immediately on the host side (link delay L applies only to IPv6 packets)
-        brSerial.writeArray(Slip.prefixReply(prefixBytes));
+        br.serial.writeArray(Slip.prefixReply(br.prefixBytes));
         prefixReplies++;
-        line("BRIDGE t_us=" + now + " PREFIX_REPLY prefix=" + prefix);
+        line("BRIDGE t_us=" + now + " PREFIX_REPLY prefix=" + br.prefix + brTag(br));
       }
       case IPV6 -> {
         outbox.add(new Pending(now, f));
-        line("BRIDGE t_us=" + now + " TX " + describe(f));
+        line("BRIDGE t_us=" + now + " TX " + describe(f) + brTag(br));
       }
       case CONFIG -> configFrames++;
       case DEBUG, TEXT -> textFrames++;
@@ -181,25 +224,46 @@ public class LockstepBridgePlugin implements Plugin {
 
   // ------------------------------------------------------------------ broker → BR
   private final class InjectEvent extends TimeEvent {
+    private final Br br;
     private final byte[] data;
 
-    InjectEvent(byte[] data) {
+    InjectEvent(Br br, byte[] data) {
+      this.br = br;
       this.data = data;
     }
 
     @Override
     public void execute(long t) {
-      brSerial.writeArray(Slip.encode(data));
+      br.serial.writeArray(Slip.encode(data));
       injected++;
-      line("BRIDGE t_us=" + t + " INJECT " + describe(data));
+      line("BRIDGE t_us=" + t + " INJECT " + describe(data) + brTag(br));
     }
+  }
+
+  /** BR serving the IPv6 destination of {@code pkt} (longest prefix match), or null. */
+  private Br routeTo(byte[] pkt) {
+    if (pkt.length < 40) return null;
+    Br best = null;
+    for (var b : brs) {
+      if (b.matches(pkt, 24) && (best == null || b.prefixLen > best.prefixLen)) best = b;
+    }
+    return best;
+  }
+
+  private String brTag(Br br) {
+    return brs.size() > 1 ? " br=" + br.moteId : "";
   }
 
   // ------------------------------------------------------------------ barrier
   private void onBarrier(long t) {
     try {
       if (!helloSent) {
-        send("{\"body\":{\"name\":" + MiniJson.quote(name) + ",\"prefixes\":[" + MiniJson.quote(prefix)
+        var pl = new StringBuilder();
+        for (var b : brs) {
+          if (pl.length() > 0) pl.append(',');
+          pl.append(MiniJson.quote(b.prefix));
+        }
+        send("{\"body\":{\"name\":" + MiniJson.quote(name) + ",\"prefixes\":[" + pl
                 + "],\"proto\":2},\"type\":\"HELLO\"}");
         helloSent = true;
       } else {
@@ -235,7 +299,9 @@ public class LockstepBridgePlugin implements Plugin {
       if (type.equals("BYE")) {
         line("BRIDGE t_us=" + t + " SUMMARY windows=" + windows + " sent=" + sent + " injected=" + injected
                 + " prefix_replies=" + prefixReplies + " text_frames=" + textFrames + " config_frames=" + configFrames
-                + " deferred=" + deferred + " slip_overflow=" + slip.overflow + " bye=\"" + body.get("reason") + "\"");
+                + " deferred=" + deferred + " slip_overflow=" + slipOverflow()
+                + (brs.size() > 1 ? " brs=" + brs.size() + " unroutable=" + unroutable : "")
+                + " bye=\"" + body.get("reason") + "\"");
         closeEvents();
         sim.stopSimulation((Integer) null);
         return;
@@ -257,7 +323,14 @@ public class LockstepBridgePlugin implements Plugin {
           fail(t, "delivery t_rx=" + trx + " outside window [" + t + "," + until + ")");
           return;
         }
-        sim.scheduleEvent(new InjectEvent(MiniJson.unhex(MiniJson.str(pk, "data_hex"))), trx);
+        byte[] data = MiniJson.unhex(MiniJson.str(pk, "data_hex"));
+        Br dst = routeTo(data);
+        if (dst == null) {
+          unroutable++;
+          line("BRIDGE t_us=" + t + " UNROUTABLE t_rx=" + trx + " " + describe(data));
+          continue;
+        }
+        sim.scheduleEvent(new InjectEvent(dst, data), trx);
       }
       sim.scheduleEvent(barrier, until);
     } catch (RuntimeException e) {
@@ -282,6 +355,12 @@ public class LockstepBridgePlugin implements Plugin {
     if (!sock.send(s.getBytes(StandardCharsets.UTF_8))) {
       throw new IllegalStateException("zmq send failed");
     }
+  }
+
+  private long slipOverflow() {
+    long n = 0;
+    for (var b : brs) n += b.slip.overflow;
+    return n;
   }
 
   private void line(String s) {

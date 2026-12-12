@@ -9,7 +9,15 @@
  *   - Time: for each ADVANCE{until}, Simulator::Stop(until-Now) + Simulator::Run() -> Now()==until.
  *     Half-open window [T, until): a packet captured at exact time until is sent in the NEXT READY.
  *
- *   ./build/scratch/halow_lockstep_bridge --broker=tcp://127.0.0.1:5555 --name=ns3 --prefix=fd01::/64
+ *
+ * Phase 3A: 1..N ghost STAs (AID k = lower 13 bits of MAC 02:00:00:00:HH:LL, k = 1..N), contiguous RAW groups,
+ * configurable beacon interval / DTIM period / RAW slot duration, and per-STA MAC/PHY statistics in JSON.
+ * --subnets lists the Cooja-side IPv6 subnets and the STA serving each ("fd00::/64@1,fd00:0:0:1::/64@2"):
+ * a packet from the broker is injected by the STA serving its source address, and the AP routes each subnet
+ * to that STA's link-local address. With one STA every packet uses STA 1 (Phase 2 behaviour).
+ *
+ *   ./build/scratch/halow_lockstep_bridge --broker=tcp://127.0.0.1:5555 --name=ns3 --prefix=fd01::/64 \
+ *       --numStas=2 --subnets=fd00::/64@1,fd00:0:0:1::/64@2 --statsJson=ns3_stats.json
  */
 #include "ns3/core-module.h"
 #include "ns3/network-module.h"
@@ -20,11 +28,17 @@
 #include "ns3/ndisc-cache.h"
 #include "ns3/ipv6-l3-protocol.h"
 #include "ns3/ipv6-interface.h"
+#include "ns3/yans-wifi-phy.h"
+#include "ns3/wifi-phy-state-helper.h"
+#include "ns3/pointer.h"
 
 #include <zmq.h>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -203,32 +217,119 @@ Ev (const char *event)
                    << " " << event;
 }
 
-/* ------------------------------------------------------------------ ghost STA */
+/* ------------------------------------------------------------------ ghost STAs */
 struct OutPkt { int64_t t_us; std::string hex; };
 
-static Ptr<WifiNetDevice> g_sta;
+enum { PHY_IDLE, PHY_CCA_BUSY, PHY_TX, PHY_RX, PHY_SWITCHING, PHY_SLEEP, PHY_STATES };
+static const char *const kPhyStateName[PHY_STATES] = {"idle", "cca_busy", "tx", "rx", "switching", "sleep"};
+
+struct StaState
+{
+  Ptr<WifiNetDevice> dev;
+  Mac48Address mac;
+  uint16_t aid;
+  uint32_t rawGroup;
+  std::string subnets;
+  uint64_t injected, captured, ignored, txDrop, dataFailed, finalDataFailed, apDataFailed, apFinalDataFailed, sleeps;
+  int64_t assocUs;
+  int64_t phyUs[PHY_STATES];
+  int64_t phyCoveredUs;  // end of the latest interval reported by the PHY state logger
+  StaState () : aid (0), rawGroup (0), injected (0), captured (0), ignored (0), txDrop (0), dataFailed (0),
+                finalDataFailed (0), apDataFailed (0), apFinalDataFailed (0), sleeps (0), assocUs (-1), phyCoveredUs (0)
+  {
+    for (int i = 0; i < PHY_STATES; ++i) phyUs[i] = 0;
+  }
+};
+
+struct Subnet { uint8_t net[16]; uint32_t len; size_t sta; std::string text; };
+
+static std::vector<StaState> g_stas;
+static std::vector<Subnet> g_subnets;
 static Mac48Address g_apMac;
 static std::vector<OutPkt> g_outbox;
-static uint64_t g_injected = 0, g_captured = 0, g_ignored = 0, g_txDrop = 0;
-static int64_t g_assocUs = -1;
+static uint64_t g_unrouted = 0;
+
+/* Single STA: Phase 2 log format unchanged; several STAs: events carry " sta=<k>" */
+static std::string
+StaTag (size_t k)
+{
+  return g_stas.size () > 1 ? " sta=" + std::to_string (k + 1) : std::string ();
+}
+
+static Mac48Address
+StaMacForAid (uint16_t aid)
+{
+  char b[18];
+  std::snprintf (b, sizeof (b), "02:00:00:00:%02x:%02x", (aid >> 8) & 0xff, aid & 0xff);
+  return Mac48Address (b);
+}
+
+static bool
+PrefixMatch (const uint8_t *addr, const Subnet &n)
+{
+  for (uint32_t bit = 0; bit < n.len; ++bit)
+    {
+      uint8_t m = 0x80 >> (bit & 7);
+      if ((addr[bit >> 3] & m) != (n.net[bit >> 3] & m))
+        return false;
+    }
+  return true;
+}
+
+/* STA index for an IPv6 packet from the broker: the subnet containing its source address (longest match) */
+static int
+StaForPacket (const std::vector<uint8_t> &b)
+{
+  if (g_stas.size () == 1)
+    return 0;
+  if (b.size () < 40)
+    return -1;
+  int best = -1;
+  uint32_t bestLen = 0;
+  for (size_t i = 0; i < g_subnets.size (); ++i)
+    if (PrefixMatch (&b[8], g_subnets[i]) && (best < 0 || g_subnets[i].len > bestLen))
+      {
+        best = (int) g_subnets[i].sta;
+        bestLen = g_subnets[i].len;
+      }
+  return best;
+}
 
 static void
 Inject (std::vector<uint8_t> bytes)
 {
+  int k = StaForPacket (bytes);
+  if (k < 0)
+    {
+      ++g_unrouted;
+      Ev ("INJECT_UNROUTED") << " len=" << bytes.size () << std::endl;
+      return;
+    }
   Ptr<Packet> p = Create<Packet> (&bytes[0], bytes.size ());
-  g_sta->Send (p, g_apMac, 0x86DD);
-  ++g_injected;
-  Ev ("INJECT") << " len=" << bytes.size () << std::endl;
+  g_stas[k].dev->Send (p, g_apMac, 0x86DD);
+  ++g_stas[k].injected;
+  Ev ("INJECT") << " len=" << bytes.size () << StaTag (k) << std::endl;
+}
+
+static size_t
+StaIndexOf (Ptr<NetDevice> dev)
+{
+  for (size_t k = 0; k < g_stas.size (); ++k)
+    if (PeekPointer (g_stas[k].dev) == PeekPointer (dev))
+      return k;
+  NS_FATAL_ERROR ("unknown STA device");
+  return 0;
 }
 
 static void
 StaRx (Ptr<NetDevice> dev, Ptr<const Packet> p, uint16_t proto, const Address &from, const Address &to,
        NetDevice::PacketType type)
 {
+  size_t k = StaIndexOf (dev);
   /* unicast IPv6 addressed to STA only: AP's multicast ND/RA does not cross the bridge (design §6) */
   if (proto != 0x86DD || type != NetDevice::PACKET_HOST)
     {
-      ++g_ignored;
+      ++g_stas[k].ignored;
       return;
     }
   uint32_t n = p->GetSize ();
@@ -238,29 +339,138 @@ StaRx (Ptr<NetDevice> dev, Ptr<const Packet> p, uint16_t proto, const Address &f
   o.t_us = Simulator::Now ().GetMicroSeconds ();
   o.hex = ToHex (&buf[0], n);
   g_outbox.push_back (o);
-  ++g_captured;
-  Ev ("CAPTURE") << " len=" << n << std::endl;
+  ++g_stas[k].captured;
+  Ev ("CAPTURE") << " len=" << n << StaTag (k) << std::endl;
 }
 
 static void
-OnAssoc (std::string ctx, Mac48Address bssid)
+OnAssoc (size_t k, Mac48Address bssid)
 {
-  if (g_assocUs < 0)
-    g_assocUs = Simulator::Now ().GetMicroSeconds ();
-  Ev ("STA_ASSOC") << " bssid=" << bssid << std::endl;
+  if (g_stas[k].assocUs < 0)
+    g_stas[k].assocUs = Simulator::Now ().GetMicroSeconds ();
+  Ev ("STA_ASSOC") << " bssid=" << bssid << StaTag (k) << std::endl;
 }
 
 static void
-OnDeAssoc (std::string ctx, Mac48Address bssid)
+OnDeAssoc (size_t k, Mac48Address bssid)
 {
-  Ev ("STA_DEASSOC") << " bssid=" << bssid << std::endl;
+  Ev ("STA_DEASSOC") << " bssid=" << bssid << StaTag (k) << std::endl;
 }
 
 static void
-OnStaTxDrop (Ptr<const Packet> p)
+OnStaTxDrop (size_t k, Ptr<const Packet> p)
 {
-  ++g_txDrop;
-  Ev ("STA_TX_DROP") << " size=" << p->GetSize () << std::endl;
+  ++g_stas[k].txDrop;
+  Ev ("STA_TX_DROP") << " size=" << p->GetSize () << StaTag (k) << std::endl;
+}
+
+/* MAC retransmissions: each failed data attempt (no ACK) is one retry; final failure = packet dropped */
+static void OnStaDataFailed (size_t k, Mac48Address) { ++g_stas[k].dataFailed; }
+static void OnStaFinalDataFailed (size_t k, Mac48Address) { ++g_stas[k].finalDataFailed; }
+
+static void
+OnApDataFailed (bool final, Mac48Address dst)
+{
+  for (size_t k = 0; k < g_stas.size (); ++k)
+    if (g_stas[k].mac == dst)
+      {
+        if (final) ++g_stas[k].apFinalDataFailed;
+        else ++g_stas[k].apDataFailed;
+      }
+}
+
+static void
+OnPhyState (size_t k, Time start, Time duration, WifiPhy::State state)
+{
+  int i = (int) state;
+  if (i < 0 || i >= PHY_STATES)
+    return;
+  g_stas[k].phyUs[i] += duration.GetMicroSeconds ();
+  if (i == PHY_SLEEP)
+    ++g_stas[k].sleeps;
+  int64_t end = (start + duration).GetMicroSeconds ();
+  if (end > g_stas[k].phyCoveredUs)
+    g_stas[k].phyCoveredUs = end;
+}
+
+static Ptr<WifiPhyStateHelper>
+PhyStateOf (Ptr<WifiNetDevice> dev)
+{
+  Ptr<YansWifiPhy> phy = DynamicCast<YansWifiPhy> (dev->GetPhy ());
+  NS_ABORT_MSG_IF (!phy, "STA PHY is not a YansWifiPhy");
+  PointerValue v;
+  phy->GetAttribute ("State", v);
+  return v.Get<WifiPhyStateHelper> ();
+}
+
+/* Account the interval since the last logged PHY state change to the current state (open at the end of the run) */
+static void
+ClosePhyAccounting (size_t k)
+{
+  Ptr<WifiPhyStateHelper> st = PhyStateOf (g_stas[k].dev);
+  int64_t now = Simulator::Now ().GetMicroSeconds ();
+  if (now <= g_stas[k].phyCoveredUs)
+    return;
+  int i = (int) st->GetState ();
+  if (i >= 0 && i < PHY_STATES)
+    g_stas[k].phyUs[i] += now - g_stas[k].phyCoveredUs;
+  g_stas[k].phyCoveredUs = now;
+}
+
+static void
+WriteStatsJson (const std::string &path, const std::string &config)
+{
+  std::ofstream f (path.c_str ());
+  NS_ABORT_MSG_IF (!f, "cannot write " << path);
+  int64_t now = Simulator::Now ().GetMicroSeconds ();
+  f << "{\"t_us\":" << now << ",\"config\":" << config << ",\"unrouted_injections\":" << g_unrouted << ",\"stas\":[";
+  for (size_t k = 0; k < g_stas.size (); ++k)
+    {
+      const StaState &s = g_stas[k];
+      int64_t awake = 0;
+      for (int i = 0; i < PHY_STATES; ++i)
+        if (i != PHY_SLEEP) awake += s.phyUs[i];
+      int64_t observed = awake + s.phyUs[PHY_SLEEP];
+      std::ostringstream mac;
+      mac << s.mac;
+      f << (k ? "," : "") << "{\"sta\":" << k + 1 << ",\"mac\":\"" << mac.str () << "\",\"aid\":" << s.aid
+        << ",\"raw_group\":" << s.rawGroup << ",\"subnets\":\"" << JsonEscape (s.subnets) << "\""
+        << ",\"assoc_us\":" << s.assocUs << ",\"tx_pkts\":" << s.injected << ",\"rx_pkts\":" << s.captured
+        << ",\"ignored_rx\":" << s.ignored << ",\"mac_tx_drop\":" << s.txDrop
+        << ",\"uplink_retries\":" << s.dataFailed << ",\"uplink_final_failures\":" << s.finalDataFailed
+        << ",\"downlink_retries\":" << s.apDataFailed << ",\"downlink_final_failures\":" << s.apFinalDataFailed
+        << ",\"sleep_periods\":" << s.sleeps << ",\"phy_us\":{";
+      for (int i = 0; i < PHY_STATES; ++i)
+        f << (i ? "," : "") << "\"" << kPhyStateName[i] << "\":" << s.phyUs[i];
+      f << "},\"sleep_us\":" << s.phyUs[PHY_SLEEP] << ",\"awake_us\":" << awake << ",\"observed_us\":" << observed
+        << ",\"sleep_ratio\":" << std::setprecision (6) << std::fixed
+        << (observed > 0 ? (double) s.phyUs[PHY_SLEEP] / observed : 0.0) << "}";
+    }
+  f << "]}" << std::endl;
+}
+
+/* "fd00::/64@1,fd00:0:0:1::/64@2" -> subnets served by STA indices (1-based in the argument) */
+static void
+ParseSubnets (const std::string &spec, uint32_t numStas)
+{
+  std::stringstream ss (spec);
+  std::string item;
+  while (std::getline (ss, item, ','))
+    {
+      if (item.empty ()) continue;
+      size_t at = item.find ('@'), slash = item.find ('/');
+      NS_ABORT_MSG_IF (at == std::string::npos || slash == std::string::npos || slash > at,
+                       "--subnets item must be <prefix>/<len>@<sta>: " << item);
+      Subnet n;
+      n.text = item.substr (0, at);
+      Ipv6Address a (item.substr (0, slash).c_str ());
+      a.GetBytes (n.net);
+      n.len = std::atoi (item.substr (slash + 1, at - slash - 1).c_str ());
+      long sta = std::atol (item.substr (at + 1).c_str ());
+      NS_ABORT_MSG_IF (n.len > 128 || sta < 1 || sta > (long) numStas, "--subnets: bad item " << item);
+      n.sta = (size_t) (sta - 1);
+      g_subnets.push_back (n);
+    }
 }
 
 /* ------------------------------------------------------------------ AP IPv6 UDP echo (same as Phase 1B) */
@@ -314,34 +524,50 @@ main (int argc, char *argv[])
   std::string broker = "tcp://127.0.0.1:5555";
   std::string name = "ns3";
   std::string prefix = "fd01::/64";
-  std::string staMac = "02:00:00:00:00:01";
   std::string apAddr = "fd01::1";
   std::string tracePrefix = "";
+  std::string subnets = "";
+  std::string statsJson = "";
   uint32_t channelWidth = 1;
   uint16_t echoPort = 9000;
   double distance = 50.0;
   uint32_t beaconUs = 102400;
+  uint32_t numStas = 1;
+  uint32_t dtimPeriod = 1;
+  uint32_t rawGroups = 1;
+  uint32_t rawSlotUs = 0;
   int recvTimeoutMs = 30000;
 
   CommandLine cmd;
   cmd.AddValue ("broker", "Broker ZMQ endpoint (DEALER connects)", broker);
   cmd.AddValue ("name", "HELLO client name", name);
   cmd.AddValue ("prefix", "IPv6 prefix of this client (broker routing)", prefix);
-  cmd.AddValue ("staMac", "Ghost STA MAC (AID = lower 13 bits; RAW group [1..1])", staMac);
   cmd.AddValue ("apAddr", "AP IPv6 address (/64)", apAddr);
   cmd.AddValue ("tracePrefix", "pcap prefix if non-empty", tracePrefix);
   cmd.AddValue ("channelWidth", "S1G channel width in MHz (1|2)", channelWidth);
   cmd.AddValue ("echoPort", "AP UDP echo port", echoPort);
-  cmd.AddValue ("distance", "AP-STA distance (m)", distance);
+  cmd.AddValue ("distance", "AP-STA distance (m); STAs are placed on a circle around the AP", distance);
   cmd.AddValue ("beaconUs", "Beacon interval (us)", beaconUs);
+  cmd.AddValue ("numStas", "Number of ghost STAs (1..63); STA k has MAC 02:00:00:00:HH:LL with AID k", numStas);
+  cmd.AddValue ("dtimPeriod", "DTIM period (beacons)", dtimPeriod);
+  cmd.AddValue ("rawGroups", "Number of RAW groups; AIDs 1..numStas are split into contiguous groups", rawGroups);
+  cmd.AddValue ("rawSlotUs", "RAW slot duration (us); 0 = fill the beacon interval", rawSlotUs);
+  cmd.AddValue ("subnets", "Cooja-side subnets and serving STA: <prefix>/<len>@<sta>[,...]", subnets);
+  cmd.AddValue ("statsJson", "Per-STA MAC/PHY statistics JSON written at the end if non-empty", statsJson);
   cmd.AddValue ("recvTimeoutMs", "broker response timeout (ms)", recvTimeoutMs);
   cmd.Parse (argc, argv);
+
+  NS_ABORT_MSG_IF (numStas < 1 || numStas > 63, "--numStas must be 1..63 (one TIM block)");
+  NS_ABORT_MSG_IF (rawGroups < 1 || rawGroups > numStas || rawGroups > 8, "--rawGroups must be 1..min(numStas, 8)");
+  NS_ABORT_MSG_IF (dtimPeriod < 1 || dtimPeriod > 255, "--dtimPeriod must be 1..255");
+  NS_ABORT_MSG_IF (channelWidth != 1 && channelWidth != 2, "--channelWidth must be 1 or 2");
+  ParseSubnets (subnets, numStas);
 
   /* DefaultSimulatorImpl (default) — RealtimeSimulatorImpl is intentionally NOT used */
   GlobalValue::Bind ("ChecksumEnabled", BooleanValue (true));
 
-  NodeContainer staNode, apNode;
-  staNode.Create (1);
+  NodeContainer staNodes, apNode;
+  staNodes.Create (numStas);
   apNode.Create (1);
 
   /* ---- Channel / PHY: identical to Phase 1B ---- */
@@ -371,20 +597,59 @@ main (int argc, char *argv[])
   wifi.SetRemoteStationManager ("ns3::ConstantRateWifiManager", "DataMode", StringValue (mode),
                                 "ControlMode", StringValue (mode));
 
-  /* ---- RAW: single RPS, single group AID 1..1, single slot (Phase 1B config) ---- */
+  /* ---- RAW: one RPS element, rawGroups contiguous AID groups, one slot per STA of a group (max 7 or 63).
+   * Slot duration = 500 + 120 * count us. Format 1: count < 2048 and <= 7 slots; format 0: count < 256 and
+   * <= 63 slots. Auto (rawSlotUs = 0) fills beaconUs - 6000 us, which reproduces the Phase 1B single-slot RAW. */
+  std::vector<uint32_t> groupStart, groupEnd, groupSlots;
+  uint32_t totalSlots = 0;
+  for (uint32_t g = 0, aid = 1; g < rawGroups; ++g)
+    {
+      uint32_t size = numStas / rawGroups + (g < numStas % rawGroups ? 1 : 0);
+      groupStart.push_back (aid);
+      groupEnd.push_back (aid + size - 1);
+      groupSlots.push_back (std::min<uint32_t> (size, 63));
+      totalSlots += groupSlots.back ();
+      aid += size;
+    }
+  bool needFormat0 = false;
+  for (uint32_t g = 0; g < rawGroups; ++g)
+    needFormat0 = needFormat0 || groupSlots[g] > 7;
+  uint32_t slotCount;
+  if (rawSlotUs == 0)
+    {
+      NS_ABORT_MSG_IF (beaconUs < 6000 + 620 * totalSlots, "beacon interval too short for " << totalSlots << " RAW slots");
+      slotCount = ((beaconUs - 6000) / totalSlots - 500) / 120;
+      slotCount = std::min<uint32_t> (slotCount, needFormat0 ? 255 : 2047);
+    }
+  else
+    {
+      NS_ABORT_MSG_IF (rawSlotUs < 620, "--rawSlotUs must be >= 620 (500 + 120 * count, count >= 1)");
+      slotCount = (rawSlotUs - 500) / 120;
+      NS_ABORT_MSG_IF (slotCount > (needFormat0 ? 255u : 2047u),
+                       "--rawSlotUs too long for the RAW slot format (max " << (needFormat0 ? 255 : 2047) * 120 + 500
+                       << " us" << (needFormat0 ? " with more than 7 slots per group" : "") << ")");
+    }
+  uint32_t slotUs = 500 + 120 * slotCount;
+  NS_ABORT_MSG_IF ((uint64_t) slotUs * totalSlots + 6000 > beaconUs,
+                   "RAW layout (" << totalSlots << " slots x " << slotUs << " us) does not fit in beacon interval "
+                   << beaconUs << " us (6000 us reserved)");
+
   RPSVector rpsList;
   RPS *rps = new RPS;
-  RPS::RawAssignment raw;
-  raw.SetRawControl (0);
-  raw.SetSlotCrossBoundary (1);
-  raw.SetSlotFormat (1);
-  uint16_t slotCount = (beaconUs - 500 - 6000) / 120;
-  if (slotCount > 2047) slotCount = 2047;
-  raw.SetSlotDurationCount (slotCount);
-  raw.SetSlotNum (1);
-  uint16_t page = 0, aidStart = 1, aidEnd = 1;
-  raw.SetRawGroup ((aidEnd << 13) | (aidStart << 2) | page);
-  rps->SetRawAssignment (raw);
+  std::ostringstream rawDesc;
+  for (uint32_t g = 0; g < rawGroups; ++g)
+    {
+      RPS::RawAssignment raw;
+      raw.SetRawControl (0);
+      raw.SetSlotCrossBoundary (1);
+      raw.SetSlotFormat (needFormat0 ? 0 : 1);
+      raw.SetSlotDurationCount (slotCount);
+      raw.SetSlotNum (groupSlots[g]);
+      uint32_t page = 0;
+      raw.SetRawGroup ((groupEnd[g] << 13) | (groupStart[g] << 2) | page);
+      rps->SetRawAssignment (raw);
+      rawDesc << (g ? ";" : "") << groupStart[g] << "-" << groupEnd[g] << "x" << groupSlots[g];
+    }
   rpsList.rpsset.push_back (rps);
 
   pageSlice ps;
@@ -396,16 +661,16 @@ main (int argc, char *argv[])
   ps.SetTIMOffset (0);
   TIM tim;
   tim.SetPageIndex (0);
-  tim.SetDTIMPeriod (1);
+  tim.SetDTIMPeriod (dtimPeriod);
 
   S1gWifiMacHelper mac = S1gWifiMacHelper::Default ();
   Ssid ssid ("halow-bridge");
   mac.SetType ("ns3::StaWifiMac", "Ssid", SsidValue (ssid), "ActiveProbing", BooleanValue (false));
-  NetDeviceContainer staDev = wifi.Install (phy, mac, staNode);
+  NetDeviceContainer staDev = wifi.Install (phy, mac, staNodes);
 
   mac.SetType ("ns3::ApWifiMac", "Ssid", SsidValue (ssid),
                "BeaconInterval", TimeValue (MicroSeconds (beaconUs)),
-               "NRawStations", UintegerValue (1),
+               "NRawStations", UintegerValue (numStas),
                "RPSsetup", RPSVectorValue (rpsList),
                "PageSliceSet", pageSliceValue (ps),
                "TIMSet", TIMValue (tim));
@@ -415,19 +680,39 @@ main (int argc, char *argv[])
   phy.Set ("TxPowerEnd", DoubleValue (30.0));
   NetDeviceContainer apDev = wifi.Install (phy, mac, apNode);
 
-  /* In this fork, AID = lower 13 bits of MAC (ap-wifi-mac.cc SendAssocResp): 02:00:00:00:00:01 -> AID=1 = RAW [1..1] */
-  staDev.Get (0)->SetAddress (Mac48Address (staMac.c_str ()));
+  /* In this fork, AID = lower 13 bits of MAC (ap-wifi-mac.cc SendAssocResp): STA k -> 02:00:00:00:HH:LL, AID k */
+  g_stas.resize (numStas);
+  for (uint32_t k = 0; k < numStas; ++k)
+    {
+      StaState &st = g_stas[k];
+      st.aid = k + 1;
+      st.mac = StaMacForAid (st.aid);
+      staDev.Get (k)->SetAddress (st.mac);
+      st.dev = staDev.Get (k)->GetObject<WifiNetDevice> ();
+      for (uint32_t g = 0; g < rawGroups; ++g)
+        if (groupStart[g] <= st.aid && st.aid <= groupEnd[g])
+          st.rawGroup = g;
+    }
+  for (size_t i = 0; i < g_subnets.size (); ++i)
+    {
+      std::string &l = g_stas[g_subnets[i].sta].subnets;
+      l += (l.empty () ? "" : ",") + g_subnets[i].text;
+    }
 
   MobilityHelper mob;
   Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator> ();
-  pos->Add (Vector (0, 0, 0));        // AP
-  pos->Add (Vector (distance, 0, 0)); // STA
+  pos->Add (Vector (0, 0, 0));  // AP
+  for (uint32_t k = 0; k < numStas; ++k)
+    {
+      double th = 2.0 * M_PI * k / numStas;  // STA 1 at (distance, 0) as in Phase 1B
+      pos->Add (Vector (distance * std::cos (th), distance * std::sin (th), 0));
+    }
   mob.SetPositionAllocator (pos);
   mob.SetMobilityModel ("ns3::ConstantPositionMobilityModel");
   mob.Install (apNode);
-  mob.Install (staNode);
+  mob.Install (staNodes);
 
-  /* ---- AP: IPv6-only, manual link-local, default route -> ghost STA link-local, PERMANENT ND ---- */
+  /* ---- AP: IPv6-only, manual link-local, routes -> ghost STA link-locals, PERMANENT ND ---- */
   InternetStackHelper stack;
   stack.SetIpv4StackInstall (false);
   stack.Install (apNode);
@@ -438,38 +723,75 @@ main (int argc, char *argv[])
   ip6->AddAddress (ifIdx, Ipv6InterfaceAddress (Ipv6Address::MakeAutoconfiguredLinkLocalAddress (
                             Mac48Address::ConvertFrom (apDev.Get (0)->GetAddress ())), Ipv6Prefix (64)));
   ip6->SetUp (ifIdx);
-  Ipv6Address nextHop = Ipv6Address::MakeAutoconfiguredLinkLocalAddress (Mac48Address (staMac.c_str ()));
+  /* Default route via the link-local address of the STA of the first subnet (STA 1 without --subnets), as in
+   * Phase 2. Further subnets get network routes whose next hop is an on-link GLOBAL address of the serving STA
+   * (EUI-64 in the AP prefix): for non-default routes this ns-3 version selects the source address from the
+   * gateway, so a link-local gateway would make the AP answer from fe80::, which RPL does not forward. */
+  size_t defSta = g_subnets.empty () ? 0 : g_subnets[0].sta;
+  Ipv6Address nextHop = Ipv6Address::MakeAutoconfiguredLinkLocalAddress (g_stas[defSta].mac);
+  Ipv6Address apNet = Ipv6Address (apAddr.c_str ()).CombinePrefix (Ipv6Prefix (64));
   Ipv6StaticRoutingHelper rh;
   rh.GetStaticRouting (ip6)->SetDefaultRoute (nextHop, ifIdx);
-  /* Ghost STA has no IP stack and cannot answer NS -> PERMANENT entry is REQUIRED in lockstep */
+  for (size_t i = 0; i < g_subnets.size (); ++i)
+    {
+      if (g_subnets[i].sta == defSta) continue;
+      Ipv6Address net (g_subnets[i].net);
+      rh.GetStaticRouting (ip6)->AddNetworkRouteTo (
+          net, Ipv6Prefix ((uint8_t) g_subnets[i].len),
+          Ipv6Address::MakeAutoconfiguredAddress (g_stas[g_subnets[i].sta].mac, apNet), ifIdx);
+    }
+  /* Ghost STAs have no IP stack and cannot answer NS -> PERMANENT entries are REQUIRED in lockstep */
   {
     Ptr<NdiscCache> nd = apNode.Get (0)->GetObject<Ipv6L3Protocol> ()->GetInterface (ifIdx)->GetNdiscCache ();
     NS_ABORT_MSG_IF (!nd, "AP NdiscCache missing");
-    NdiscCache::Entry *e = nd->Lookup (nextHop);
-    if (!e)
-      e = nd->Add (nextHop);
-    e->SetMacAddress (Mac48Address (staMac.c_str ()));
-    e->MarkPermanent ();
+    for (uint32_t k = 0; k < numStas; ++k)
+      {
+        Ipv6Address hops[2] = {Ipv6Address::MakeAutoconfiguredLinkLocalAddress (g_stas[k].mac),
+                               Ipv6Address::MakeAutoconfiguredAddress (g_stas[k].mac, apNet)};
+        for (int h = 0; h < (numStas > 1 ? 2 : 1); ++h)
+          {
+            NdiscCache::Entry *e = nd->Lookup (hops[h]);
+            if (!e)
+              e = nd->Add (hops[h]);
+            e->SetMacAddress (g_stas[k].mac);
+            e->MarkPermanent ();
+          }
+      }
   }
 
   Ptr<Socket> echo = Socket::CreateSocket (apNode.Get (0), UdpSocketFactory::GetTypeId ());
   echo->Bind (Inet6SocketAddress (Ipv6Address::GetAny (), echoPort));
   echo->SetRecvCallback (MakeCallback (&EchoRecv));
 
-  /* ---- Ghost STA ---- */
-  g_sta = staDev.Get (0)->GetObject<WifiNetDevice> ();
+  /* ---- Ghost STAs: capture, association, drops, retries, PHY states ---- */
   g_apMac = Mac48Address::ConvertFrom (apDev.Get (0)->GetAddress ());
-  staNode.Get (0)->RegisterProtocolHandler (MakeCallback (&StaRx), 0x86DD, g_sta, true);
-  g_sta->GetMac ()->TraceConnectWithoutContext ("MacTxDrop", MakeCallback (&OnStaTxDrop));
-  Config::Connect ("/NodeList/*/DeviceList/0/$ns3::WifiNetDevice/Mac/$ns3::RegularWifiMac/$ns3::StaWifiMac/Assoc",
-                   MakeCallback (&OnAssoc));
-  Config::Connect ("/NodeList/*/DeviceList/0/$ns3::WifiNetDevice/Mac/$ns3::RegularWifiMac/$ns3::StaWifiMac/DeAssoc",
-                   MakeCallback (&OnDeAssoc));
+  for (uint32_t k = 0; k < numStas; ++k)
+    {
+      Ptr<WifiNetDevice> d = g_stas[k].dev;
+      staNodes.Get (k)->RegisterProtocolHandler (MakeCallback (&StaRx), 0x86DD, d, true);
+      d->GetMac ()->TraceConnectWithoutContext ("MacTxDrop", MakeBoundCallback (&OnStaTxDrop, (size_t) k));
+      d->GetMac ()->TraceConnectWithoutContext ("Assoc", MakeBoundCallback (&OnAssoc, (size_t) k));
+      d->GetMac ()->TraceConnectWithoutContext ("DeAssoc", MakeBoundCallback (&OnDeAssoc, (size_t) k));
+      d->GetRemoteStationManager ()->TraceConnectWithoutContext ("MacTxDataFailed",
+                                                                  MakeBoundCallback (&OnStaDataFailed, (size_t) k));
+      d->GetRemoteStationManager ()->TraceConnectWithoutContext ("MacTxFinalDataFailed",
+                                                                  MakeBoundCallback (&OnStaFinalDataFailed, (size_t) k));
+      PhyStateOf (d)->TraceConnectWithoutContext ("State", MakeBoundCallback (&OnPhyState, (size_t) k));
+    }
+  {
+    Ptr<WifiRemoteStationManager> apm = apDev.Get (0)->GetObject<WifiNetDevice> ()->GetRemoteStationManager ();
+    apm->TraceConnectWithoutContext ("MacTxDataFailed", MakeBoundCallback (&OnApDataFailed, false));
+    apm->TraceConnectWithoutContext ("MacTxFinalDataFailed", MakeBoundCallback (&OnApDataFailed, true));
+  }
 
   if (!tracePrefix.empty ())
     {
       phy.EnablePcap (tracePrefix + "-ap", apDev.Get (0), true);
-      phy.EnablePcap (tracePrefix + "-sta", staDev.Get (0), true);
+      if (numStas == 1)
+        phy.EnablePcap (tracePrefix + "-sta", staDev.Get (0), true);
+      else
+        for (uint32_t k = 0; k < numStas; ++k)
+          phy.EnablePcap (tracePrefix + "-sta" + std::to_string (k + 1), staDev.Get (k), true);
     }
 
   /* ---- Lockstep loop ---- */
@@ -480,10 +802,16 @@ main (int argc, char *argv[])
   zmq_setsockopt (sock, ZMQ_RCVTIMEO, &recvTimeoutMs, sizeof (recvTimeoutMs));
   NS_ABORT_MSG_IF (zmq_connect (sock, broker.c_str ()) != 0, "zmq_connect " << broker);
 
-  Ev ("START") << " broker=" << broker << " name=" << name << " prefix=" << prefix << " staMac=" << staMac
-               << " apMac=" << g_apMac << " apAddr=" << apAddr << " nextHop=" << nextHop << " bw="
-               << channelWidth << "MHz mode=" << mode << " beacon_us=" << beaconUs
-               << " raw_slot_us=" << (500 + 120 * slotCount) << std::endl;
+  std::ostringstream cfg;
+  cfg << "{\"num_stas\":" << numStas << ",\"channel_mhz\":" << channelWidth << ",\"mode\":\"" << mode
+      << "\",\"beacon_us\":" << beaconUs << ",\"dtim_period\":" << dtimPeriod << ",\"raw_groups\":" << rawGroups
+      << ",\"raw_layout\":\"" << rawDesc.str () << "\",\"raw_slot_format\":" << (needFormat0 ? 0 : 1)
+      << ",\"raw_slot_us\":" << slotUs << ",\"distance_m\":" << distance << "}";
+  Ev ("START") << " broker=" << broker << " name=" << name << " prefix=" << prefix << " stas=" << numStas
+               << " sta1Mac=" << g_stas[0].mac << " apMac=" << g_apMac << " apAddr=" << apAddr
+               << " nextHop=" << nextHop << " subnets=" << (subnets.empty () ? "-" : subnets) << " bw="
+               << channelWidth << "MHz mode=" << mode << " beacon_us=" << beaconUs << " dtim=" << dtimPeriod
+               << " raw=" << rawDesc.str () << " raw_slot_us=" << slotUs << std::endl;
 
   ZSend (sock, "{\"body\":{\"name\":\"" + JsonEscape (name) + "\",\"prefixes\":[\"" + JsonEscape (prefix)
                    + "\"],\"proto\":2},\"type\":\"HELLO\"}");
@@ -552,10 +880,26 @@ main (int argc, char *argv[])
       ++windows;
     }
 
-  Ev ("SUMMARY") << " windows=" << windows << " delivered=" << delivered << " injected=" << g_injected
-                 << " captured=" << g_captured << " sent=" << sent << " ignored_rx=" << g_ignored
-                 << " sta_tx_drop=" << g_txDrop << " assoc_us=" << g_assocUs << " now_mismatch=" << nowMismatch
+  uint64_t injected = 0, captured = 0, ignored = 0, txDrop = 0;
+  int64_t assocUs = -1;
+  for (size_t k = 0; k < g_stas.size (); ++k)
+    {
+      injected += g_stas[k].injected;
+      captured += g_stas[k].captured;
+      ignored += g_stas[k].ignored;
+      txDrop += g_stas[k].txDrop;
+      if (g_stas[k].assocUs >= 0 && (assocUs < 0 || g_stas[k].assocUs > assocUs))
+        assocUs = g_stas[k].assocUs;  // time by which every associated STA had associated
+      ClosePhyAccounting (k);
+    }
+  Ev ("SUMMARY") << " windows=" << windows << " delivered=" << delivered << " injected=" << injected
+                 << " captured=" << captured << " sent=" << sent << " ignored_rx=" << ignored
+                 << " sta_tx_drop=" << txDrop << " assoc_us=" << assocUs << " now_mismatch=" << nowMismatch
+                 << (g_stas.size () > 1 ? " stas=" + std::to_string (g_stas.size ()) + " unrouted="
+                                          + std::to_string (g_unrouted) : std::string ())
                  << " bye=\"" << endReason << "\"" << std::endl;
+  if (!statsJson.empty ())
+    WriteStatsJson (statsJson, cfg.str ());
   zmq_close (sock);
   zmq_ctx_term (ctx);
   Simulator::Destroy ();

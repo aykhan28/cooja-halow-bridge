@@ -1,0 +1,37 @@
+# cooja-halow-bridge scenario: Phase 2 baseline (1 border router, 3 TSCH nodes, 1 HaLow STA).
+# Rendered by scripts/generate_scenario.py into a Cooja .csc, ns-3 and broker arguments, and the Contiki
+# compile-time header contiki-side/apps/scenario-conf.h. These values reproduce the published v0.1.0 network.
+
+simulation:
+  duration_s: 60          # virtual time
+  delta_ms: 1.0           # lockstep window Δ (must be <= link_delay_ms)
+  link_delay_ms: 1.0      # bridge link delay L between the BR serial line and the ghost STA
+  seed: 1                 # Cooja random seed
+  ns3_rng_run: 1          # ns-3 RngRun (1 = ns-3 default)
+
+tsch_network:
+  num_nodes: 3            # TSCH UDP sender motes (border routers not included)
+  num_border_routers: 1   # each BR is the RPL root and TSCH coordinator of its own cluster and IPv6 prefix
+  topology: manual        # star | grid | random_disk | manual
+  positions:              # manual only: metres, BRs first then nodes (one cluster)
+    border_routers: [[0, 0]]
+    nodes: [[30, 0], [0, 30], [60, 0]]
+  tx_range_m: 50          # Cooja UDGM transmission range
+  interference_range_m: 100
+  slotframe_length: 3     # TSCH minimal-schedule slotframe length (slots)
+  traffic_interval_s: 5   # telemetry packet period per node
+  payload_bytes: 24       # UDP payload (>= 24; bytes after the 24-byte header are padding)
+  telemetry_interval_s: 10  # Energest + TSCH state log period per node
+
+halow_network:
+  num_stas: 1             # ghost STAs; STA k has MAC 02:00:00:00:HH:LL and AID k; BR i is served by STA ((i-1) mod num_stas)+1
+  channel_mhz: 1          # 1 | 2
+  beacon_interval_ms: 102.4
+  dtim_period: 1
+  raw_groups: 1           # contiguous AID groups, one RAW assignment each
+  raw_slot_duration_ms: auto  # auto = fill the beacon interval minus 6 ms
+  distance_m: 50          # AP-STA distance; STAs are spread on a circle around the AP
+
+energy_model:             # used by analysis/analyze_lockstep.py (CC2420-class radio and MSP430-class MCU)
+  voltage_v: 3.0
+  current_ma: {tx: 17.4, listen: 18.8, cpu: 1.8, lpm: 0.0545, deep_lpm: 0.0001}

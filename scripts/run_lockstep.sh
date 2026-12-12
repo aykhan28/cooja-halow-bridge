@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# Phase 2.3/2.4: single-command lockstep co-simulation — sync_broker + Cooja (LockstepBridgePlugin) + ns-3.
+# Single-command lockstep co-simulation — sync_broker + Cooja (LockstepBridgePlugin) + ns-3.
 # Real time, tun/tap, network namespace, or sudo are NOT required: both simulators advance in virtual time via broker windows.
+# The scenario comes from a YAML file rendered by scripts/generate_scenario.py (Phase 3A).
 #
-#   scripts/run_lockstep.sh [sim_s=60] [run_dir=logs/lockstep-<ts>]
+#   scripts/run_lockstep.sh [sim_s] [run_dir=logs/lockstep-<ts>]
 #
-# Env: NS3=real|fake (real: halow_lockstep_bridge, fake: bridge/fake_client.py echo)  SEED=1
-#      DELTA_US=1000 LINK_US=1000 PORT=5590 TIMEOUT_S=1800
+# Env: CONFIG=configs/default.yaml  NS3=real|fake (real: halow_lockstep_bridge, fake: bridge/fake_client.py echo)
+#      SEED, DELTA_US, LINK_US (override the YAML values when set)  PORT=5590 TIMEOUT_S=1800
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SIM_S="${1:-60}"
+CONFIG="${CONFIG:-$ROOT/configs/default.yaml}"
+SIM_S_ARG="${1:-}"
 RUN_DIR="${2:-$ROOT/logs/lockstep-$(date +%Y%m%d-%H%M%S)}"
-NS3_MODE="${NS3:-real}"; SEED="${SEED:-1}"
-DELTA_US="${DELTA_US:-1000}"; LINK_US="${LINK_US:-1000}"; PORT="${PORT:-5590}"; TIMEOUT_S="${TIMEOUT_S:-1800}"
+NS3_MODE="${NS3:-real}"; PORT="${PORT:-5590}"; TIMEOUT_S="${TIMEOUT_S:-1800}"
 CONTIKI="$ROOT/third_party/contiki-ng"
 COOJA="$CONTIKI/tools/cooja"
 NS3DIR="$ROOT/third_party/ns-3-802.11ah"
@@ -25,31 +26,35 @@ EP="tcp://127.0.0.1:$PORT"   # JeroMQ's ipc:// transport is incompatible with li
 if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then echo "port $PORT already in use" >&2; exit 1; fi
 mkdir -p "$RUN_DIR"; RUN_DIR="$(cd "$RUN_DIR" && pwd)"
 
-# Run-specific .csc: template + absolute resource paths
-sed -e "s|@BROKER@|$EP|" -e "s|@EVENTS_LOG@|$RUN_DIR/cooja_events.log|" -e "s|@RECV_TIMEOUT_MS@|600000|" \
-    -e "s|\[CONFIG_DIR\]|$ROOT/contiki-side/scenarios|g" \
-    "$ROOT/contiki-side/scenarios/mvp_lockstep.csc" > "$RUN_DIR/sim.csc"
+# Run-specific scenario: sim.csc, ns3.args, broker.args, scenario.env/json (+ contiki-side/apps/scenario-conf.h)
+GEN=(--out "$RUN_DIR" --broker "$EP" --recv-timeout-ms 600000)
+[ -z "$SIM_S_ARG" ] || GEN+=(--duration-s "$SIM_S_ARG")
+[ -z "${SEED:-}" ] || GEN+=(--seed "$SEED")
+[ -z "${DELTA_US:-}" ] || GEN+=(--delta-us "$DELTA_US")
+[ -z "${LINK_US:-}" ] || GEN+=(--link-us "$LINK_US")
+"$PY" "$ROOT/scripts/generate_scenario.py" "$CONFIG" "${GEN[@]}" > "$RUN_DIR/generate.json"
+# shellcheck disable=SC1091
+. "$RUN_DIR/scenario.env"
 printf 'DEFAULT_PROJECTDIRS=%s\n' "$PLUGIN" > "$RUN_DIR/cooja.user.properties"
 cat > "$RUN_DIR/params.txt" <<EOF
-sim_s=$SIM_S ns3=$NS3_MODE seed=$SEED delta_us=$DELTA_US link_us=$LINK_US endpoint=$EP
+sim_s=$SIM_S ns3=$NS3_MODE seed=$SEED delta_us=$DELTA_US link_us=$LINK_US endpoint=$EP config=$(basename "$CONFIG") stas=$NUM_STAS brs=$NUM_BRS nodes=$NUM_NODES
 EOF
+mapfile -t BROKER_ARGS < "$RUN_DIR/broker.args"
+mapfile -t NS3_ARGS < "$RUN_DIR/ns3.args"
 
 PIDS=()
 cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT
 
 cd "$ROOT"
-"$PY" -m bridge.sync_broker --bind "$EP" --clients cooja ns3 --window-us "$DELTA_US" --link-delay-us "$LINK_US" \
-  --end-us $((SIM_S * 1000000)) --trace "$RUN_DIR/lockstep_trace.jsonl" --csv "$RUN_DIR/lockstep.csv" \
-  --hello-timeout-ms 600000 --recv-timeout-ms 120000 > "$RUN_DIR/broker.log" 2>&1 &
+"$PY" -m bridge.sync_broker "${BROKER_ARGS[@]}" > "$RUN_DIR/broker.log" 2>&1 &
 BROKER=$!; PIDS+=("$BROKER")
 
 if [ "$NS3_MODE" = fake ]; then
   "$PY" -m bridge.fake_client --name ns3 --role echo --prefix fd01::/64 --addr fd01::1 --proc-us 100 \
     --connect "$EP" --recv-timeout-ms 600000 --log "$RUN_DIR/ns3_fake.jsonl" > "$RUN_DIR/ns3.log" 2>&1 &
 else
-  ( cd "$NS3DIR" && LD_LIBRARY_PATH="$NS3DIR/build" exec "$NS3_BIN" --broker="$EP" --name=ns3 --prefix=fd01::/64 \
-      --recvTimeoutMs=600000 --tracePrefix="$RUN_DIR/ns3" ) > "$RUN_DIR/ns3.log" 2>&1 &
+  ( cd "$NS3DIR" && LD_LIBRARY_PATH="$NS3DIR/build" exec "$NS3_BIN" "${NS3_ARGS[@]}" ) > "$RUN_DIR/ns3.log" 2>&1 &
 fi
 NS3P=$!; PIDS+=("$NS3P")
 
