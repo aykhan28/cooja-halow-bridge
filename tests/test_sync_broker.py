@@ -195,3 +195,10 @@ def test_zmq_client_bye_ends_run(tmp_path):
     tn.join(10)
     s.close(0)
     assert result["ok"] and result["reason"] == "client_bye:cooja:user_stop"
+
+
+def test_udp6_checksum_valid():
+    from bridge.fake_client import udp6_checksum_ok
+    p = pkt(tag=b"odd-length-payload")
+    assert udp6_checksum_ok(p)
+    assert not udp6_checksum_ok(p[:-1] + bytes([p[-1] ^ 1]))

@@ -30,11 +30,34 @@ else:
 UDP_SPORT, UDP_DPORT = 8765, 9000
 
 
+# Contiki tsch-udp-sender telemetri biçimi (big-endian, 24 bayt): magic node len seq tx_us asn
+TELEMETRY = struct.Struct("!4sHHIQI")
+
+
+def _csum16(data: bytes) -> int:
+    if len(data) % 2:
+        data += b"\0"
+    s = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return ~s & 0xFFFF
+
+
 def build_udp6(src: str, dst: str, sport: int, dport: int, payload: bytes) -> bytes:
-    """Minimal IPv6 + UDP (checksum 0; köprü/broker yalnızca IPv6 başlığına bakar)."""
-    udp = struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload
+    """IPv6 + UDP, geçerli UDP checksum ile (IPv6'da zorunlu; ns-3 ChecksumEnabled=true ile doğrular)."""
+    s6, d6 = ipaddress.IPv6Address(src).packed, ipaddress.IPv6Address(dst).packed
+    ulen = 8 + len(payload)
+    pseudo = s6 + d6 + struct.pack("!I3xB", ulen, 17)
+    ck = _csum16(pseudo + struct.pack("!HHHH", sport, dport, ulen, 0) + payload) or 0xFFFF
+    udp = struct.pack("!HHHH", sport, dport, ulen, ck) + payload
     hdr = struct.pack("!IHBB", 6 << 28, len(udp), 17, 64)
-    return hdr + ipaddress.IPv6Address(src).packed + ipaddress.IPv6Address(dst).packed + udp
+    return hdr + s6 + d6 + udp
+
+
+def udp6_checksum_ok(data: bytes) -> bool:
+    ulen = struct.unpack("!H", data[44:46])[0]
+    pseudo = data[8:24] + data[24:40] + struct.pack("!I3xB", ulen, 17)
+    return _csum16(pseudo + data[40:40 + ulen]) == 0
 
 
 def parse_udp6(data: bytes) -> tuple[str, str, int, int, bytes]:
@@ -56,6 +79,7 @@ class FakeSim:
     jitter_us: int = 0
     proc_us: int = 100
     seed: int = 1
+    node: int = 2
     t_us: int = 0
     events: list = field(default_factory=list)   # heap: (t, seq, kind, data)
     log: list = field(default_factory=list)      # deterministik olay günlüğü
@@ -87,13 +111,13 @@ class FakeSim:
             t, _, kind, data = heapq.heappop(self.events)
             if kind == "send":
                 self._tx_seq += 1
-                payload = struct.pack("!4sIQ", b"HLW1", self._tx_seq, t)
+                payload = TELEMETRY.pack(b"HLW1", self.node, TELEMETRY.size, self._tx_seq, t, 0)
                 out.append((t, build_udp6(self.addr, self.peer, UDP_SPORT, UDP_DPORT, payload)))
                 self.log.append(("tx", t, self._tx_seq))
                 self._schedule(t + self.period_us + self._jitter(), "send", b"")
             elif kind == "rx":
                 src, dst, sport, dport, payload = parse_udp6(data)
-                _, seq, t0 = struct.unpack("!4sIQ", payload[:16])
+                _, _, _, seq, t0, _ = TELEMETRY.unpack(payload[:TELEMETRY.size])
                 if self.role == "echo":
                     self.log.append(("rx", t, seq, src))
                     self._schedule(t + self.proc_us, "echo",
@@ -140,11 +164,15 @@ def main(argv=None) -> int:
     ap.add_argument("--jitter-us", type=int, default=0)
     ap.add_argument("--proc-us", type=int, default=100)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--start-us", type=int, default=1000, help="ilk gönderim zamanı")
+    ap.add_argument("--log", type=Path, help="deterministik olay günlüğü (JSONL)")
     ap.add_argument("--connect", default="tcp://127.0.0.1:5555")
     a = ap.parse_args(argv)
-    sim = FakeSim(a.name, a.role, a.prefix, a.addr, a.peer, a.period_us, jitter_us=a.jitter_us,
-                  proc_us=a.proc_us, seed=a.seed)
+    sim = FakeSim(a.name, a.role, a.prefix, a.addr, a.peer, a.period_us, start_us=a.start_us,
+                  jitter_us=a.jitter_us, proc_us=a.proc_us, seed=a.seed)
     reason = sim.run(a.connect)
+    if a.log:
+        a.log.write_text("".join(json.dumps(e) + "\n" for e in sim.log))
     print(json.dumps({"name": a.name, "bye": reason, "events": len(sim.log)}))
     return 0
 

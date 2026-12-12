@@ -108,7 +108,7 @@ varsayılan 20 dk TIMEOUT'tan bağımsız). Headless'ta en az bir `SIM_CONTROL_P
   **dışında** bir kez yapılır (`scripts/fetch_deps.sh`), koşu çevrimdışıdır. Gradle Java 25 toolchain'i ve
   `-Werror` kullanılıyor → eklenti ayrı küçük bir Gradle/`javac` projesi, Cooja build'ine dokunulmaz.
 
-## 6. ns-3 İstemcisi: `ns3-side/scratch/halow_lockstep.cc`
+## 6. ns-3 İstemcisi: `ns3-side/scratch/halow_lockstep_bridge.cc`
 
 **Seçim:** `DefaultSimulatorImpl` + `main()` içinde **Stop/Run döngüsü** (çekirdek değişikliği yok, tek thread,
 I/O olay callback'i dışında):
@@ -154,7 +154,7 @@ Cooja mote'larının sürekli zamanlayıcıları yüzünden kazanç sınırlı; 
 | 2.0 ✅ | Bağımlılıklar: sistem `libzmq3-dev` 4.3.5 (+`zmq.hpp`); `waf.sh` `LINKFLAGS_EXTRA=-Wl,--no-as-needed -lzmq` (yalın `-lzmq` `--as-needed` ile düşüyor); `scratch/zmq_smoke.cc` ✓. `scripts/fetch_deps.sh`: JeroMQ 0.6.0 + jnacl 1.0.0 (SHA-1 doğrulamalı) → `third_party/jeromq/`; `JeromqSmoke.java` DEALER ↔ pyzmq ROUTER ✓ | libzmq kaynak derlemesi gereksiz kaldı |
 | 2.1 ✅ | `bridge/protocol.py` v2 + `sync_broker.py` (soketsiz `LockstepCore` + ZMQ `run()`; toplu teslim, en uzun önek yönlendirme, t_rx'i içeren pencerede teslim, `late_us`, `--trace` JSONL / `--csv`) | `tests/test_sync_broker.py` 12 test ✓ (çift yönlü echo RTT = 2L+proc tam; aynı seed → iz bayt-bayt aynı) |
 | 2.2a ✅ | `bridge/fake_client.py` (ayrık olaylı sahte simülatör: source / echo) | 2.1 testlerinde kullanılıyor |
-| 2.2b | ns-3 `halow_lockstep.cc` + waf bağlama | sahte Cooja istemcisiyle: ping benzeri IPv6 paketi STA→AP→STA, `Now()==until` her turda |
+| 2.2b ✅ | ns-3 `halow_lockstep_bridge.cc` (DefaultSimulatorImpl + Stop/Run, ZMQ C API DEALER, gömülü mini JSON; hayalet STA `Send` + promisc `RegisterProtocolHandler`) + `scripts/run_lockstep_fake.sh` | 10 s sanal / ~2.9 s duvar: 10 000 pencere, `now_mismatch=0`, `late=0`; uplink 84/84 (assoc @1.509 s öncesi 6 paket `MacTxDrop`), echo 67/84 (downlink kaybı Faz 1B ile aynı oranda, ~%80), RTT med 62 / p95 114 ms. İki koşu: teslim izi, istemci günlüğü, ns-3 olay günlüğü bayt-bayt aynı |
 | 2.2c | Cooja `LockstepPlugin` + `mvp_lockstep.csc` (speedlimit yok) | sahte ns-3 istemcisiyle: `?P/!P` el sıkışması, BR TSCH başlıyor, IPv6 çerçeveleri broker'da görünüyor |
 | 2.3 | Entegrasyon: `scripts/run_lockstep.sh [sim_s] [--delta-us] [--link-delay-us]` | 60 s **sanal** koşu; `analysis/analyze_mvp.py --lockstep` PDR/RTT |
 | 2.4 | Doğrulama | (a) **determinizm:** aynı seed ile iki koşu → `lockstep.csv` ve paket logları bayt-bayt aynı; (b) **saat kayması = 0** (her bariyerde iki tarafın `t_us`'si eşit, yapı gereği); (c) Faz 1B real-time ile PDR/RTT karşılaştırması; (d) Δ taraması (1, 5, 10 ms) → `late_us` ve sonuç duyarlılığı |
@@ -175,3 +175,16 @@ Cooja ana döngü `Simulation.java:200-281`, `EventQueue` peek yok; ns-3 `Defaul
 | 60 000 tur/60 s ZMQ ek yükü | önce ölç; gerekirse Δ büyüt (L ile birlikte) veya §7 atlama |
 | Cooja Java 25 toolchain / `-Werror` | eklenti ayrı derlenir, Cooja build'ine dokunulmaz |
 | libzmq derleme sudo'suz | CMake ile `third_party/libzmq`; olmazsa TCP+JSON yedeği (§6) |
+
+### Faz 2.2b bulguları
+
+- **Checksum:** senaryo `ChecksumEnabled=true`; IPv6'da UDP checksum zorunlu olduğundan sahte istemci artık geçerli
+  checksum üretir (scapy ile çapraz doğrulandı). Gerçek Cooja paketleri zaten geçerli checksum taşır.
+- **Association öncesi trafik:** `StaWifiMac::Enqueue` association yoksa paketi `NotifyTxDrop` ile düşürür
+  (`sta_tx_drop` sayacı). Gerçek Cooja'da RPL/TSCH oturma süresi (> 1.5 s) bunu doğal olarak örter.
+- **Yarı açık pencere:** tam `until` anında yakalanan paket (Stop olayından önce planlanmış aynı-zaman olayı)
+  bir sonraki READY'de `t_tx=until` ile gönderilir; broker `t_tx ∈ [T, until)` kuralı korunur.
+- **pcap determinizmi:** olay/teslim izleri bayt-bayt aynı, fakat pcap'te yalnız **S1G beacon** çerçevelerinin
+  (frame control `0x1c`) birkaç baytı koşudan koşuya değişiyor (işaretçi benzeri değerler) → fork'un beacon
+  serileştirmesinde başlatılmamış alan. IPv6 veri çerçeveleri ve zaman damgaları aynı. Davranışı etkilemez;
+  Faz 2.4 determinizm ölçütü pcap yerine olay/teslim izleri üzerinden yapılır (veya beacon yaması ayrı iş).
