@@ -1,0 +1,49 @@
+# cooja-halow-bridge scenario: Phase 4A combined closed loop (blacklisting + HaLow RAW phase alignment).
+# closed_loop_sync.yaml with coexistence.mode: blacklist and cross_layer.tsch_blacklist: true. Phase alignment
+# concentrates the border router's TSCH hop in the bridge STA's RAW slot, i.e. on HaLow's own airtime; blacklisting
+# removes the TSCH channels that overlap the HaLow channel, so the aligned hop no longer collides with it.
+
+simulation:
+  duration_s: 120
+  delta_ms: 1.0
+  link_delay_ms: 1.0
+  seed: 1
+
+tsch_network:
+  num_nodes: 6
+  num_border_routers: 1
+  topology: star
+  star_radius_m: 30
+  slotframe_length: 3
+  traffic_interval_s: 2
+  payload_bytes: 24
+  telemetry_interval_s: 10
+  hopping_sequence: [11, 12, 13, 14, 15, 16, 17, 18]
+  eb_period_s: 1
+
+halow_network:
+  num_stas: 2
+  channel_mhz: 1
+  beacon_interval_ms: 102.4
+  dtim_period: 1
+  raw_groups: 1
+  raw_slot_duration_ms: auto
+
+cross_layer:
+  enabled: true
+  cooja_ctrl: true
+  tsch_blacklist: true
+  cross_layer_sync: true
+  sync_guard_us: 4000
+  sync_window_us: 40000     # arrive anywhere in the last 40 ms of the 48 ms RAW slot (minus the guard)
+
+coexistence:
+  enabled: true
+  mode: blacklist
+  halow_activity: ns3
+  halow_center_mhz: 906.5
+  tsch_hopping_sequence: [0, 8, 16, 20, 24, 32, 40, 48]
+  background_load: 0.5
+  per_overlap: 0.9
+  per_base: 0.0
+  blacklist_threshold: 3

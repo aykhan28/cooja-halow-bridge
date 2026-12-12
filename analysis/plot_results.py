@@ -3,7 +3,7 @@
 
     analysis/plot_results.py analysis/results_matrix.csv [--out docs/figures] [--configs default coexistence ...]
         [--labels default="Baseline" coexistence="Coexistence (PER)" ...] [--formats pdf png]
-        [--prefix closed_loop_] [--compare BASE:VARIANT[=TITLE] ...]
+        [--prefix closed_loop_] [--compare BASE:VARIANT[=TITLE] ... | --ablation CONFIG ...]
 
 Reads the summary CSV written by analysis/run_matrix.py and, for every successful run listed in it,
 <run_dir>/samples.json (per-packet latencies) and <run_dir>/analysis.json (per-node PDR and Energest). Samples of
@@ -21,6 +21,10 @@ With --compare (Phase 3C), one more figure contrasts feature-off and feature-on 
   fig_closed_loop       for every BASE:VARIANT pair, the mean over seeds (bar) and every seed (dot) of echo PDR,
                         packets dropped by the coexistence model, mean HaLow latency (uplink + downlink segments,
                         bridge included) and mean end-to-end RTT; one panel per metric, each with its own axis
+
+With --ablation (Phase 4A), fig_closed_loop instead shows the same four metrics for every listed scenario side by
+side (one bar per scenario, fixed categorical colors in the order given), e.g. baseline, each feature alone and the
+features combined.
 
 --prefix is prepended to every output file name, so several matrices can share one figure directory.
 """
@@ -303,6 +307,46 @@ def fig_compare(runs, pairs, labels, out, formats):
     return files
 
 
+def fig_ablation(runs, conds, labels, out, formats):
+    """One panel per metric, one bar per scenario (mean over seeds) with every seed as a dot."""
+    conds = [c for c in conds if runs.get(c)]
+    if not conds:
+        return []
+    fig, axes = plt.subplots(1, len(COMPARE_METRICS), figsize=(7.2, 2.5), squeeze=False)
+    table = []
+    for k, (key, title, fn) in enumerate(COMPARE_METRICS):
+        ax = axes[0][k]
+        top = 0.0
+        for j, cfg in enumerate(conds):
+            vals = [v for v in (_metric(r["row"], fn) for r in runs[cfg]) if v is not None]
+            if not vals:
+                continue
+            mean = sum(vals) / len(vals)
+            top = max(top, max(vals), mean)
+            ax.bar(j, mean, width=0.72, color=SERIES[j % len(SERIES)], edgecolor="white", linewidth=1.0)
+            ax.scatter([j] * len(vals), vals, s=7, color=TEXT2, zorder=3, linewidths=0)
+            ax.annotate(f"{mean:.0f}" if mean >= 10 else f"{mean:.1f}", (j, max(vals + [mean])), xytext=(0, 2),
+                        textcoords="offset points", ha="center", va="bottom", fontsize=6.5, color=TEXT)
+            table.append([key, cfg, labels.get(cfg, cfg), len(vals), round(mean, 3), round(min(vals), 3),
+                          round(max(vals), 3)])
+        ax.set_xticks(range(len(conds)), [f"({chr(ord('a') + j - 1)})" if j else "base" for j in range(len(conds))])
+        ax.set_xlim(-0.6, len(conds) - 0.4)
+        ax.set_ylim(0, top * 1.18 if top > 0 else 1)
+        ax.grid(axis="x", visible=False)
+        ax.tick_params(axis="x", length=0)
+        ax.set_title(title, fontsize=7.5, loc="left", color=TEXT)
+    names = [(f"({chr(ord('a') + j - 1)}) " if j else "") + labels.get(c, c) for j, c in enumerate(conds)]
+    fig.legend([plt.Rectangle((0, 0), 1, 1, color=SERIES[j % len(SERIES)]) for j in range(len(conds))], names,
+               ncol=len(conds), loc="upper left", bbox_to_anchor=(0.01, 1.0), handlelength=1.0, frameon=False)
+    fig.text(0.99, 0.0, "bar = mean over seeds, dot = one seed", ha="right", va="bottom", fontsize=6.5,
+             color=TEXT2)
+    fig.tight_layout(rect=(0, 0.04, 1, 0.9), w_pad=1.0)
+    files = save(fig, out, "fig_closed_loop", formats)
+    files.append(write_table(out, "fig_closed_loop", ["metric", "config", "label", "runs", "mean", "min", "max"],
+                             table))
+    return files
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("csv", type=Path, help="summary CSV from analysis/run_matrix.py")
@@ -313,7 +357,11 @@ def main(argv=None) -> int:
     ap.add_argument("--prefix", default="", help="prefix for every output file name")
     ap.add_argument("--compare", nargs="+", default=[], metavar="BASE:VARIANT[=TITLE]",
                     help="feature-off:feature-on scenario pairs for fig_closed_loop")
+    ap.add_argument("--ablation", nargs="+", default=[], metavar="CONFIG",
+                    help="scenarios side by side in fig_closed_loop (first = baseline); replaces --compare")
     a = ap.parse_args(argv)
+    if a.compare and a.ablation:
+        ap.error("--compare and --ablation are mutually exclusive")
     global PREFIX
     PREFIX = a.prefix
     labels = dict(x.split("=", 1) for x in a.labels)
@@ -328,6 +376,8 @@ def main(argv=None) -> int:
     configs = a.configs
     if configs and pairs:
         configs = list(dict.fromkeys(configs + [c for b, v, _ in pairs for c in (b, v)]))
+    if configs and a.ablation:
+        configs = list(dict.fromkeys(configs + a.ablation))
     runs = load(a.csv, configs)
     if not runs:
         print(json.dumps({"error": "no successful runs with samples in CSV"}))
@@ -337,6 +387,8 @@ def main(argv=None) -> int:
         + fig_nodes(runs, labels, a.out, a.formats)
     if pairs:
         files += fig_compare(runs, pairs, labels, a.out, a.formats)
+    if a.ablation:
+        files += fig_ablation(runs, a.ablation, labels, a.out, a.formats)
     print(json.dumps({"configs": {c: len(r) for c, r in runs.items()}, "files": files}))
     return 0
 

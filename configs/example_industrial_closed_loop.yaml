@@ -1,0 +1,53 @@
+# cooja-halow-bridge example: industrial monitoring with closed-loop interference protection.
+# Ten machines on a factory floor (grid, 25 m spacing, one gateway) report every 5 s over an 8-channel TSCH hopping sequence
+# in the same Sub-1 GHz band as a busy HaLow network (30 % background load); two TSCH channels overlap the HaLow
+# channel. Both Phase 3C mechanisms are on: the broker's coexistence model blacklists a channel after 3 collisions
+# and the border router switches the whole cluster's hopping sequence at a common ASN; senders align their uplink to
+# the bridge STA's RAW slot (a second, idle HaLow station shares the beacon interval).
+# Switch a mechanism off for comparison, e.g. SET="cross_layer.cross_layer_sync=false".
+# Run: CONFIG=configs/example_industrial_closed_loop.yaml scripts/run_lockstep.sh "" logs/run-industrial
+
+simulation:
+  duration_s: 120
+  delta_ms: 1.0
+  link_delay_ms: 1.0
+  seed: 1
+
+tsch_network:
+  num_nodes: 10
+  num_border_routers: 1
+  topology: grid
+  grid_spacing_m: 25
+  slotframe_length: 3
+  traffic_interval_s: 5
+  payload_bytes: 24
+  telemetry_interval_s: 10
+  hopping_sequence: [11, 12, 13, 14, 15, 16, 17, 18]
+  eb_period_s: 1
+
+halow_network:
+  num_stas: 2
+  channel_mhz: 1
+  beacon_interval_ms: 102.4
+  dtim_period: 1
+  raw_groups: 1
+  raw_slot_duration_ms: auto
+  distance_m: 80
+
+cross_layer:
+  enabled: true
+  cooja_ctrl: true
+  tsch_blacklist: true
+  cross_layer_sync: true
+  sync_guard_us: 4000
+  sync_window_us: 40000
+
+coexistence:
+  enabled: true
+  mode: blacklist
+  halow_activity: ns3
+  halow_center_mhz: 906.5
+  tsch_hopping_sequence: [0, 8, 16, 20, 24, 32, 40, 48]
+  background_load: 0.3
+  per_overlap: 0.9
+  blacklist_threshold: 3

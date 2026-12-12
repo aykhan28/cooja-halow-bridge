@@ -5,6 +5,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "analysis"))
 import plot_results  # noqa: E402
@@ -97,3 +99,11 @@ def test_closed_loop_columns_and_comparison_figure(tmp_path):
     assert tab[("echo_pdr", "on")]["pair"] == "Feature" and tab[("echo_pdr", "base")]["feature"] == "off"
     assert float(tab[("rtt_mean", "base")]["mean"]) == 91.5 and tab[("drop_interference", "on")]["mean"] == "1.0"
     assert float(tab[("halow_mean", "on")]["min"]) == 6.0
+
+    ab = tmp_path / "ab"
+    assert plot_results.main([str(csv_path), "--out", str(ab), "--formats", "png", "--labels", "on=Feature",
+                              "--ablation", "base", "on"]) == 0
+    tab = {(t["metric"], t["config"]): t for t in csv.DictReader(open(ab / "fig_closed_loop.csv"))}
+    assert tab[("echo_pdr", "on")]["label"] == "Feature" and float(tab[("rtt_mean", "base")]["mean"]) == 91.5
+    with pytest.raises(SystemExit):
+        plot_results.main([str(csv_path), "--out", str(ab), "--compare", "base:on", "--ablation", "base", "on"])

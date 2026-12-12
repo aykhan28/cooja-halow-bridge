@@ -224,3 +224,20 @@ def test_cross_layer_sync_renders_phase_alignment(tmp_path):
 def test_invalid_phase3c_values_are_rejected(tmp_path, sets):
     with pytest.raises(gs.ConfigError):
         run(tmp_path, ROOT / "configs/default.yaml", *sets)
+
+
+@pytest.mark.parametrize("name", ["example_smart_agriculture", "example_industrial_closed_loop",
+                                  "example_multi_gateway", "closed_loop_combined"])
+def test_bundled_example_configs(tmp_path, name):
+    """Phase 4A example and ablation scenarios render, and a dozing HaLow STA's sleep cycle (beacon interval x DTIM
+    period) stays below the AP's MAC queue lifetime (ns3::WifiMacQueue::MaxDelay = 500 ms), beyond which the AP drops
+    the frames it buffers for the station."""
+    res, out, sc = run(tmp_path, ROOT / "configs" / f"{name}.yaml")
+    h = sc["config"]["halow_network"]
+    assert float(h["beacon_interval_ms"]) * int(h["dtim_period"]) < 500
+    assert (out / "firmware" / "scenario-conf.h").exists() and (out / "sim.csc").exists()
+    if name == "example_multi_gateway":
+        assert (res["border_routers"], res["stas"]) == (2, 2)
+        assert res["subnets"] == "fd00::/64@1,fd00:0:0:1::/64@2"
+    if name in ("example_industrial_closed_loop", "closed_loop_combined"):
+        assert res["tsch_blacklist"] and res["cross_layer_sync"] and res["coexistence"]

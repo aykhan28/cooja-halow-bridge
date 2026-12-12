@@ -12,9 +12,12 @@ given seed.
 > and per-node Energest / per-STA MAC telemetry.
 > Phase 3B: a deterministic cross-layer control channel (`CTRL`), an optional Sub-1 GHz HaLow/TSCH
 > coexistence model driven by ns-3's real HaLow TX timeline, and an experiment-matrix and plotting pipeline.
-> Phase 3C (main): the control loop is closed inside Cooja — the border router applies interference-aware channel
+> Phase 3C: the control loop is closed inside Cooja — the border router applies interference-aware channel
 > blacklists to the live TSCH hopping sequence and TSCH senders align their uplink to the HaLow RAW phase — and every
 > run builds its firmware in a private directory.
+> Phase 4A (main): combined closed-loop ablation (blacklisting + RAW phase alignment), ready-to-run example scenarios
+> ([`configs/README.md`](configs/README.md)) and upstream contribution packages for the ns-3 802.11ah fork
+> ([`docs/upstream_contributions/`](docs/upstream_contributions/)).
 
 ## Features
 
@@ -148,31 +151,36 @@ with two STAs sharing the beacon interval as RAW slots; the HaLow downlink takes
 the AP buffers each echo for the dozing STA until it wakes up again. Node 4 of the baseline (two hops) has the highest duty
 cycle because it keeps listening until it joins RPL.
 
-### Closed loop in Cooja (Phase 3C)
+### Closed loop in Cooja (Phase 3C) and combined ablation (Phase 4A)
 
-Matrix: three scenarios × seeds 1–3, 120 s virtual time each, Δ = L = 1 ms (`configs/closed_loop_*.yaml`, summary in
+Matrix: four scenarios × seeds 1–3, 120 s virtual time each, Δ = L = 1 ms (`configs/closed_loop_*.yaml`, summary in
 [`analysis/results_closed_loop.csv`](analysis/results_closed_loop.csv)): six TSCH nodes sending every 2 s over eight
 radio channels, two of which overlap the HaLow channel, 50 % background HaLow load, two STAs in RAW slots.
 
-| Mean over 3 seeds | Baseline | (a) Blacklisting | (b) RAW phase sync |
-|---|---|---|---|
-| Echo PDR | 71.8 % | **95.1 %** | 68.5 % |
-| Coexistence drops per run | 77.3 | **6.0** | 86.3 |
-| HaLow latency (uplink + downlink), mean | 113.6 ms | 112.6 ms | **104.0 ms** |
-| HaLow uplink / downlink, median | 8.8 / 104.6 ms | 6.6 / 98.8 ms | **4.2 / 90.6 ms** |
-| TSCH uplink, median | 47.9 ms | 66.2 ms | 59.3 ms |
-| RTT mean (pooled p95) | 412 ms (1249) | 613 ms (2758) | 397 ms (1050) |
-| Clock drift | 0.0 ms | 0.0 ms | 0.0 ms |
+| Mean over 3 seeds | Baseline | (a) Blacklisting | (b) RAW phase align | (c) Combined |
+|---|---|---|---|---|
+| Echo PDR | 71.8 % | 95.1 % | 68.5 % | **95.7 %** |
+| Coexistence drops per run | 77.3 | **6.0** | 86.3 | 6.7 |
+| HaLow latency (uplink + downlink), mean | 113.6 ms | 112.6 ms | **104.0 ms** | 107.0 ms |
+| HaLow uplink / downlink, median | 8.8 / 104.6 ms | 6.6 / 98.8 ms | **4.2 / 90.6 ms** | **4.2** / 92.0 ms |
+| TSCH uplink, median | **47.9 ms** | 66.2 ms | 59.3 ms | 88.3 ms |
+| RTT mean (pooled p95) | 412 ms (1249) | 613 ms (2758) | **397 ms (1050)** | 475 ms (1349) |
+| Clock drift | 0.0 ms | 0.0 ms | 0.0 ms | 0.0 ms |
 
-![Closed-loop comparison: blacklisting and RAW phase alignment, off vs. on](docs/figures/closed_loop_fig_closed_loop.png)
+![Closed-loop ablation: baseline, blacklisting, RAW phase alignment and both combined](docs/figures/closed_loop_fig_closed_loop.png)
 
 * Blacklisting removes both overlapping channels in every seed (two cluster-wide switches, each applied by all motes
   at the same ASN) and cuts coexistence losses by 92 %. More delivered packets also means more queued ones: seed 2,
   whose network forms late, has a mean RTT of 1082 ms against 334/424 ms for the other seeds.
 * RAW phase alignment makes TSCH uplink reach the bridge late inside its STA's RAW slot: the HaLow uplink median
-  halves and the echo leaves the AP earlier, at the price of a hold on the TSCH side (mean 44 ms; TSCH uplink median +11 ms). Because it also aligns
-  the border router's hop with HaLow airtime, it raises coexistence losses when overlapping channels are still in
-  use, so it pays off together with blacklisting or with separated bands.
+  halves and the echo leaves the AP earlier, at the price of a hold on the TSCH side (mean 44 ms; TSCH uplink median +11 ms).
+  Because it also aligns the border router's hop with HaLow airtime, it raises coexistence losses when overlapping
+  channels are still in use.
+* Combined, the two protections compose: blacklisting keeps coexistence losses at 6.7 per run, so the aligned hop no
+  longer collides with HaLow, and echo PDR is the highest and most stable of the four conditions (95.4–96.2 %), with
+  the HaLow uplink median of phase alignment. The TSCH costs add up, however (TSCH uplink median 88 ms), so the
+  combination suits delivery-critical traffic; recovering TSCH latency needs more than the single shared cell of the
+  minimal schedule.
 * Reruns are byte-identical (including `ctrl_trace.jsonl`); with Phase 3C features off a run is byte-identical to
   Phase 3B. Details, the control-frame format and the timing design are in
   [`docs/cross_layer.md`](docs/cross_layer.md#5-phase-3c-closed-loop-inside-cooja).
@@ -231,6 +239,7 @@ scripts/run_lockstep.sh "" logs/run-b
 CONFIG=configs/multi_gw_10n.yaml scripts/run_lockstep.sh "" logs/run-multi
 CONFIG=configs/coexistence.yaml scripts/run_lockstep.sh "" logs/run-coex        # Phase 3B coexistence model
 CONFIG=configs/closed_loop_blacklist.yaml scripts/run_lockstep.sh "" logs/run-bl  # Phase 3C closed loop
+CONFIG=configs/example_industrial_closed_loop.yaml scripts/run_lockstep.sh "" logs/run-industrial  # examples
 
 # 5. Experiment matrix and figures (Phase 3B)
 .venv/bin/python analysis/run_matrix.py configs/default.yaml configs/coexistence.yaml \
@@ -238,13 +247,14 @@ CONFIG=configs/closed_loop_blacklist.yaml scripts/run_lockstep.sh "" logs/run-bl
     --out logs/matrix-3b --csv analysis/results_matrix.csv
 .venv/bin/python analysis/plot_results.py analysis/results_matrix.csv --out docs/figures
 
-# 6. Phase 3C comparisons (closed-loop baseline vs. blacklisting vs. RAW phase alignment)
+# 6. Phase 3C/4A closed-loop ablation (baseline, blacklisting, RAW phase alignment, both combined)
 .venv/bin/python analysis/run_matrix.py configs/closed_loop_baseline.yaml configs/closed_loop_blacklist.yaml \
-    configs/closed_loop_sync.yaml --seeds 1 2 3 --duration-s 120 --out logs/matrix-3c \
-    --csv analysis/results_closed_loop.csv --port 5620
+    configs/closed_loop_sync.yaml configs/closed_loop_combined.yaml --seeds 1 2 3 --duration-s 120 \
+    --out logs/matrix-3c --csv analysis/results_closed_loop.csv --port 5620
 .venv/bin/python analysis/plot_results.py analysis/results_closed_loop.csv --out docs/figures --prefix closed_loop_ \
-    --labels closed_loop_baseline=Baseline closed_loop_blacklist=Blacklisting closed_loop_sync="RAW phase sync" \
-    --compare "closed_loop_baseline:closed_loop_blacklist=(a) Blacklist" "closed_loop_baseline:closed_loop_sync=(b) RAW sync"
+    --labels closed_loop_baseline=Baseline closed_loop_blacklist=Blacklisting "closed_loop_sync=RAW Phase Align" \
+    closed_loop_combined=Combined --ablation closed_loop_baseline closed_loop_blacklist closed_loop_sync \
+    closed_loop_combined
 ```
 
 `scripts/run_lockstep.sh [sim_s] [run_dir]` options (environment): `CONFIG` (YAML scenario, default
@@ -288,14 +298,14 @@ header is rewritten only when a value changes, so regenerating into the same run
 
 | Path | Contents |
 |---|---|
-| `configs/` | YAML scenarios: `default.yaml` (v0.1.0 baseline), `multi_gw_10n.yaml` (2 BR, 10 nodes, 2 STA), `coexistence.yaml` / `coexistence_blacklist.yaml` (Phase 3B), `closed_loop_{baseline,blacklist,sync}.yaml` (Phase 3C) |
+| `configs/` | YAML scenarios: `default.yaml` (v0.1.0 baseline), `multi_gw_10n.yaml` (2 BR, 10 nodes, 2 STA), `coexistence.yaml` / `coexistence_blacklist.yaml` (Phase 3B), `closed_loop_{baseline,blacklist,sync,combined}.yaml` (Phase 3C/4A), `example_*.yaml` (ready-to-run examples, [README](configs/README.md)) |
 | `bridge/` | `sync_broker.py` (lockstep broker, protocol v2 + `CTRL`), `protocol.py`, `interference.py` (Sub-1 GHz coexistence model, closed-loop mode), `closed_loop.py` (HaLow beacon/RAW phase aligner), `fake_client.py` (discrete-event fake simulator), `tap_router.py` (Phase 1B host routing) |
 | `contiki-side/` | Contiki-NG applications, Cooja scenarios and the Java lockstep plugin ([README](contiki-side/README.md)) |
 | `ns3-side/` | ns-3 scenarios (`halow_lockstep_bridge.cc`, `halow_tap_bridge.cc`), fork patch and build shims ([README](ns3-side/README.md)) |
 | `scripts/` | scenario generator (`generate_scenario.py`), build, dependency and run orchestration scripts |
 | `analysis/` | run analyzers, Δ sweep, experiment matrix, figure generator and committed results ([README](analysis/README.md)) |
 | `tests/` | pytest suite for the broker, protocol, control channel, coexistence model, closed loop, scenario generator and analysis pipeline |
-| `docs/` | architecture, lockstep design, cross-layer/coexistence design ([`cross_layer.md`](docs/cross_layer.md)), measurement findings and `figures/` |
+| `docs/` | architecture, lockstep design, cross-layer/coexistence design ([`cross_layer.md`](docs/cross_layer.md)), measurement findings, `figures/` and `upstream_contributions/` (issue/PR texts and patches for the ns-3 fork, Contiki-NG notes) |
 | `.github/workflows/` | CI (`ci.yml`) |
 
 ## Fixes to the ns-3-802.11ah fork
@@ -312,6 +322,9 @@ workarounds:
 | `Ipv6Interface` does not add the link-local address for `Mac48Address` devices | ND fails and an assertion aborts on the first link-local NA | the scenario adds the AP link-local address explicitly |
 | A TIM-sleeping STA misses the AP's multicast Neighbor Solicitations | echo replies stall in ND | AP default route via the STA link-local with a PERMANENT ND entry (mandatory in lockstep, where the ghost STA has no IP stack) |
 | Python 2 build system, GCC 13 errors | waf and several modules do not build | Python 3 port of 5 build scripts, `imp`/`'rU'` shims, PEP 479 fix in waflib, C++ fixes (`delete[]`, missing returns, ...) |
+
+The patch is also available split into two upstream-ready packages (run-time fixes; Python 3/GCC 13 build), each
+with issue/pull-request text, in [`docs/upstream_contributions/`](docs/upstream_contributions/).
 
 Known limitation: the fork serializes some S1G beacon fields uninitialized, so pcaps differ between identical runs in
 those bytes only; determinism is therefore judged on the event and delivery traces.

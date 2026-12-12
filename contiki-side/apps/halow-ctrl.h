@@ -50,10 +50,10 @@
 /* a frame received in a shared cell reaches the bridge about this long after the cell starts
  * (TxOffset 2120 us + a short data frame) */
 #define HALOW_CTRL_RX_OFFSET_US 5000
-/* TSCH picks the packet for an active cell at the end of the previous active slot, so a packet queued shortly
- * before a cell waits a whole slotframe. The packet is therefore handed to TSCH this long after the START of the
- * previous shared cell (while that slot runs, its packet is already chosen; the decision for the target cell is
- * made at the end of that slot) */
+/* Measured in Cooja: a packet queued 2 ms before the target shared cell is always sent one slotframe later,
+ * while a packet queued during the previous shared cell is sent in the target cell (the root cause in the TSCH
+ * slot operation has not been isolated). The packet is therefore handed to TSCH this long after the START of the
+ * previous shared cell. */
 #define HALOW_CTRL_ENQUEUE_AFTER_PREV_US 3000
 
 #if HALOW_CTRL_CONF_ENABLED

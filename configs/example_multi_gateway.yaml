@@ -1,0 +1,31 @@
+# cooja-halow-bridge example: two gateways sharing the load over two HaLow stations.
+# Twelve nodes form two independent TSCH/RPL clusters, each rooted at its own border router with its own IPv6 prefix
+# (fd00::/64, fd00:0:0:1::/64). Each border router is served by its own 802.11ah station (AID 1 and 2), and the two
+# stations transmit in separate RAW groups, so the clusters share one HaLow channel without contending in time.
+# Per-STA MAC statistics (ns3_stats.json) show how the uplink load is split between the two stations.
+# Run: CONFIG=configs/example_multi_gateway.yaml scripts/run_lockstep.sh "" logs/run-multi-gateway
+
+simulation:
+  duration_s: 120
+  delta_ms: 1.0
+  link_delay_ms: 1.0
+  seed: 1
+
+tsch_network:
+  num_nodes: 12
+  num_border_routers: 2
+  topology: star
+  star_radius_m: 30
+  slotframe_length: 5
+  traffic_interval_s: 5
+  payload_bytes: 24
+  telemetry_interval_s: 10
+
+halow_network:
+  num_stas: 2
+  channel_mhz: 1
+  beacon_interval_ms: 102.4
+  dtim_period: 1
+  raw_groups: 2
+  raw_slot_duration_ms: auto
+  distance_m: 50

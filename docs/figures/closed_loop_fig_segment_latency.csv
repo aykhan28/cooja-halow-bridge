@@ -2,3 +2,4 @@ config,n_packets,tsch_uplink,halow_uplink,halow_downlink,tsch_downlink,rtt_mean_
 closed_loop_baseline,623,150.743,18.2,96.012,146.134,411.088
 closed_loop_blacklist,836,239.232,17.049,95.792,251.678,603.751
 closed_loop_sync,606,171.851,13.609,90.711,120.991,397.163
+closed_loop_combined,848,221.04,13.741,93.409,147.641,475.831

@@ -7,9 +7,9 @@
 | `sweep_delta.py` | Phase 2.5: runs `scripts/run_lockstep.sh` over Delta = L and seeds, writes `results_delta_sweep.csv` and `results_delta_sweep.md`. |
 | `results_delta_sweep.{csv,md}` | Committed results of the Delta sweep. |
 | `run_matrix.py` | Phase 3B: runs every YAML scenario × seed through `scripts/run_lockstep.sh`, analyzes each run (`analysis.json`, per-packet `samples.json`) and writes one summary CSV row per run. Phase 3C adds the closed-loop switches, mean segment latencies, coexistence overlap counts, reported hopping-sequence switches and phase-alignment hold times. |
-| `plot_results.py` | Phase 3B: publication figures (PDF + 300 dpi PNG, plus the plotted numbers as CSV) from a `run_matrix.py` CSV: per-segment latency decomposition, RTT CDF, per-node radio duty cycle and echo PDR. Phase 3C: `--compare BASE:VARIANT[=TITLE]` adds `fig_closed_loop` (feature off vs. on, per seed and mean), `--prefix` keeps several matrices in one figure directory. |
+| `plot_results.py` | Phase 3B: publication figures (PDF + 300 dpi PNG, plus the plotted numbers as CSV) from a `run_matrix.py` CSV: per-segment latency decomposition, RTT CDF, per-node radio duty cycle and echo PDR. Phase 3C: `--compare BASE:VARIANT[=TITLE]` adds `fig_closed_loop` (feature off vs. on, per seed and mean), `--prefix` keeps several matrices in one figure directory. Phase 4A: `--ablation CONFIG ...` draws `fig_closed_loop` with one bar per scenario instead (baseline, each feature alone, combined). |
 | `results_matrix.csv` | Committed Phase 3B matrix (4 scenarios × 3 seeds, 120 s); figures in [`docs/figures/`](../docs/figures/). |
-| `results_closed_loop.csv` | Committed Phase 3C matrix (closed-loop baseline, blacklisting, RAW phase alignment × 3 seeds, 120 s); figures `docs/figures/closed_loop_*`. |
+| `results_closed_loop.csv` | Committed Phase 3C/4A matrix (closed-loop baseline, blacklisting, RAW phase alignment, combined × 3 seeds, 120 s); figures `docs/figures/closed_loop_*`. |
 
 Raw run outputs stay under `logs/` (not committed). The analysis scripts read them directly and print short JSON,
 so long logs never need to be inspected by hand.

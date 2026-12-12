@@ -1,0 +1,35 @@
+# cooja-halow-bridge example: smart agriculture (wide area, low traffic, long HaLow sleep).
+# Twelve soil/climate sensors scattered over a field report every 60 s to one gateway over a multi-hop TSCH/RPL mesh
+# (up to 3 hops). The gateway's 802.11ah station is 400 m from the AP and dozes between DTIM beacons: a 204.8 ms
+# beacon interval with DTIM period 2 lets it sleep about half of the time. The sleep cycle (beacon interval x DTIM
+# period = 409.6 ms) must stay below the AP's MAC queue lifetime (ns3::WifiMacQueue::MaxDelay, 500 ms): frames
+# buffered longer for a dozing station are dropped (a 512 ms beacon loses a third to two thirds of the echoes).
+# Run: CONFIG=configs/example_smart_agriculture.yaml scripts/run_lockstep.sh "" logs/run-agriculture
+
+simulation:
+  duration_s: 300
+  delta_ms: 1.0
+  link_delay_ms: 1.0
+  seed: 1
+
+tsch_network:
+  num_nodes: 12
+  num_border_routers: 1
+  topology: random_disk
+  disk_radius_m: 120
+  topology_seed: 1
+  tx_range_m: 70
+  interference_range_m: 140
+  slotframe_length: 3
+  traffic_interval_s: 60
+  payload_bytes: 32
+  telemetry_interval_s: 60
+
+halow_network:
+  num_stas: 1
+  channel_mhz: 1
+  beacon_interval_ms: 204.8
+  dtim_period: 2
+  raw_groups: 1
+  raw_slot_duration_ms: auto
+  distance_m: 400

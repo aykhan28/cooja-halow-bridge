@@ -1,6 +1,6 @@
 # cooja-halow-bridge scenario: Phase 2 baseline (1 border router, 3 TSCH nodes, 1 HaLow STA).
 # Rendered by scripts/generate_scenario.py into a Cooja .csc, ns-3 and broker arguments, and the Contiki
-# compile-time header contiki-side/apps/scenario-conf.h. These values reproduce the published v0.1.0 network.
+# compile-time header <run_dir>/firmware/scenario-conf.h. These values reproduce the published v0.1.0 network.
 
 simulation:
   duration_s: 60          # virtual time

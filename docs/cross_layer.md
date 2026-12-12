@@ -177,9 +177,9 @@ numbers:
 |---|---|
 | `tests/test_ctrl_channel.py` | CTRL encoding/validation, reserved names, capability gating, deterministic routing order, byte-identical legacy `ADVANCE`, broker-addressed telemetry, end-to-end ZeroMQ run with fake clients |
 | `tests/test_interference.py` | config validation, spectral overlap, slot mapping, beacon/background/telemetry activity, deterministic PER, blacklist feedback, broker integration, run-to-run determinism over ZeroMQ |
-| `tests/test_generate_scenario.py` | Phase 3B sections off by default (Phase 3A arguments unchanged), rendering and validation; Phase 3C run-private firmware, closed-loop and phase-alignment rendering and validation |
+| `tests/test_generate_scenario.py` | Phase 3B sections off by default (Phase 3A arguments unchanged), rendering and validation; Phase 3C run-private firmware, closed-loop and phase-alignment rendering and validation; Phase 4A example/ablation configs (rendering, STA sleep cycle below the AP MAC queue lifetime) |
 | `tests/test_closed_loop.py` | Phase 3C RAW slot layout, phase aligner (emission on change, integer-only records), closed-loop coexistence model (blacklist effective only once reported, radio-channel mapping, network-time ASN alignment), broker routing of `raw_phase` |
-| `tests/test_analysis_pipeline.py` | `run_matrix` summary rows (Phase 3C columns included) and `plot_results` figures, `--prefix` and `--compare`, on synthetic runs |
+| `tests/test_analysis_pipeline.py` | `run_matrix` summary rows (Phase 3C columns included) and `plot_results` figures, `--prefix`, `--compare` and `--ablation`, on synthetic runs |
 
 The GitHub Actions workflow `.github/workflows/ci.yml` runs pyflakes, the pytest suite, the generator over every
 bundled configuration and a shell syntax check on Python 3.11 and 3.12.
@@ -253,9 +253,10 @@ packet that arrives late inside the slot is sent at once and its reply waits the
    to a phase of TSCH network time and announces it like a hopping update.
 4. A sender holds each periodic packet (at most `sync_max_wait_ms`; the send period is unchanged) and hands it to
    TSCH in time for the first shared cell (6TiSCH minimal schedule: timeslot 0 of every slotframe) whose reception at
-   the border router falls in the `sync_window_us` window that ends at the target. Contiki TSCH chooses the packet of
-   an active cell at the end of the previous active slot, so the packet is queued 3 ms after the previous shared cell
-   starts — queuing it just before the target cell would cost a whole slotframe.
+   the border router falls in the `sync_window_us` window that ends at the target. The packet is queued 3 ms after the
+   previous shared cell starts: in Cooja, a packet queued 2 ms before the target cell was always sent one slotframe
+   later (measured; the cause inside the TSCH slot operation has not been isolated, see
+   [`upstream_contributions/contiki_ng_notes.md`](upstream_contributions/contiki_ng_notes.md)).
 
 ### Configuration
 
@@ -281,26 +282,26 @@ and broker/ns-3 arguments are those of Phase 3B (only the firmware location chan
 
 ### Results
 
-Matrix: `configs/closed_loop_{baseline,blacklist,sync}.yaml` × seeds 1–3, 120 s virtual time, Δ = L = 1 ms
+Matrix: `configs/closed_loop_{baseline,blacklist,sync,combined}.yaml` × seeds 1–3, 120 s virtual time, Δ = L = 1 ms
 (summary in [`analysis/results_closed_loop.csv`](../analysis/results_closed_loop.csv)). Six TSCH nodes send every 2 s
 over an 8-channel hopping sequence (radio channels 11–18 ↔ model channels 0–48, two of which overlap the 1 MHz HaLow
 channel), with 50 % background HaLow load and two STAs sharing the beacon interval as RAW slots. The baseline has the
-closed-loop telemetry on and both features off.
+closed-loop telemetry on and both features off; (c) Combined (Phase 4A) switches both on.
 
-| Mean over 3 seeds (min–max) | Baseline | (a) Blacklisting | (b) RAW phase sync |
-|---|---|---|---|
-| Echo PDR | 71.8 % (69.5–73.4) | **95.1 %** (93.6–96.5) | 68.5 % (67.6–69.2) |
-| Uplink PDR at the AP | 88.4 % | 98.5 % | 84.2 % |
-| Coexistence drops per run | 77.3 (70–85) | **6.0** (5–7) | 86.3 (83–92) |
-| BR hops overlapping HaLow / checked | 89 / 541 | 7 / 574 | 98 / 537 |
-| Hopping-sequence switches | – | 2 (both overlapping channels, at 27–35 s) | – |
-| HaLow latency (uplink + downlink), mean | 113.6 ms | 112.6 ms | **104.0 ms** |
-| HaLow uplink / downlink, median | 8.8 / 104.6 ms | 6.6 / 98.8 ms | **4.2 / 90.6 ms** |
-| TSCH uplink, median | 47.9 ms | 66.2 ms | 59.3 ms |
-| RTT mean (pooled median / p95) | 412 ms (277 / 1249) | 613 ms (301 / 2758) | 397 ms (269 / 1050) |
-| Packets held for alignment, mean hold | – | – | 294 per run, 44 ms |
-| Radio duty cycle (mean per node) | 14.0 % | 14.1 % | 14.2 % |
-| Clock drift | 0.0 ms | 0.0 ms | 0.0 ms |
+| Mean over 3 seeds (min–max) | Baseline | (a) Blacklisting | (b) RAW phase align | (c) Combined |
+|---|---|---|---|---|
+| Echo PDR | 71.8 % (69.5–73.4) | **95.1 %** (93.6–96.5) | 68.5 % (67.6–69.2) | **95.7 %** (95.4–96.2) |
+| Uplink PDR at the AP | 88.4 % | 98.5 % | 84.2 % | 98.6 % |
+| Coexistence drops per run | 77.3 (70–85) | **6.0** (5–7) | 86.3 (83–92) | 6.7 (6–7) |
+| BR hops overlapping HaLow / checked | 89 / 541 | 7 / 574 | 98 / 537 | 7 / 581 |
+| Hopping-sequence switches | – | 2 (both overlapping channels, at 27–35 s) | – | 2 |
+| HaLow latency (uplink + downlink), mean | 113.6 ms | 112.6 ms | **104.0 ms** | 107.0 ms |
+| HaLow uplink / downlink, median | 8.8 / 104.6 ms | 6.6 / 98.8 ms | **4.2 / 90.6 ms** | **4.2** / 92.0 ms |
+| TSCH uplink, median | 47.9 ms | 66.2 ms | 59.3 ms | 88.3 ms |
+| RTT mean (pooled median / p95) | 412 ms (277 / 1249) | 613 ms (301 / 2758) | 397 ms (269 / 1050) | 475 ms (329 / 1349) |
+| Packets held for alignment, mean hold | – | – | 294 per run, 44 ms | 295 per run, 44 ms |
+| Radio duty cycle (mean per node) | 14.0 % | 14.1 % | 14.2 % | 14.2 % |
+| Clock drift | 0.0 ms | 0.0 ms | 0.0 ms | 0.0 ms |
 
 * **Blacklisting closes the loop as intended.** Both overlapping channels are removed in every seed; each switch is
   applied by all seven motes at the same ASN, and the coexistence model, which follows the sequence the border router
@@ -315,7 +316,19 @@ closed-loop telemetry on and both features off.
   sequence that still contains overlapping channels the coexistence losses grow (77 → 86 per run) and echo PDR drops
   by 3 points. Phase alignment therefore pays off when the overlapping channels are blacklisted or the bands are
   separated; the two switches can be combined.
-* Determinism and isolation: a rerun of seed 1 of the blacklisting and of the sync scenario is byte-identical to the
+* **Combined (Phase 4A): the protections compose, the TSCH costs add up.** With both switches on, blacklisting removes
+  the same two channels in every seed and the coexistence losses stay at the blacklisting level (6.7 per run), so
+  the aligned border-router hop no longer collides with HaLow: echo PDR is the highest of the four conditions
+  (95.7 %, the narrowest spread across seeds). Phase alignment keeps its HaLow benefit (uplink median 4.2 ms, HaLow
+  mean −6.6 ms vs. the baseline). The price is on the TSCH side: the TSCH uplink median (88 ms) exceeds that of
+  either feature alone (66 and 59 ms), so the RTT median (329 ms pooled) is above all other conditions while the RTT
+  mean (475 ms) and p95 stay well below those of blacklisting alone. A plausible cause, not isolated: the coexistence
+  model drops downlink echoes before they enter TSCH (about 41 per baseline run), so with blacklisting more echoes
+  occupy the single shared cell that the uplink also uses (blacklisting alone: +18 ms), and alignment confines the
+  uplink to the few shared cells inside its window (+11 ms alone). The combination is the right choice when delivery matters
+  more than median latency; a dedicated TSCH cell for the border router's parent links (instead of the single
+  shared minimal-schedule cell) is the obvious next step to recover the TSCH latency.
+* Determinism and isolation: a rerun of seed 1 of the blacklisting, the sync and the combined scenario is byte-identical to the
   matrix run (delivery trace, Cooja events, ns-3 log, virtual CSV and `ctrl_trace.jsonl`), and `configs/default.yaml`
   with Phase 3C code is byte-identical to the Phase 3B run. These three reruns were executed in parallel, each with its
   own compile-time configuration in its own firmware directory.

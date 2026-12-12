@@ -1,0 +1,149 @@
+From 95d1665438c29b0c99cacd138cfdbd9c88933a44 Mon Sep 17 00:00:00 2001
+From: aykhan28 <aykhanshirinzade28@gmail.com>
+Date: Sat, 12 Dec 2026 12:00:00 +0000
+Subject: [PATCH] wifi: fix AP downlink hang on group/unknown addresses and
+ memory errors
+
+ApWifiMac::ForwardDown searched m_AidToMacAddr for the destination with
+an unbounded do/while loop for every address that is not broadcast. For
+a multicast destination (e.g. IPv6 neighbour discovery, 33:33:xx:xx:xx:xx)
+or a station that is not associated, the loop dereferenced end() and
+never terminated, hanging the simulation. Use IsGroup() and drop frames
+to non-associated stations before the AID search.
+
+EdcaTxopN::NotifyAccessGranted dereferenced m_sleepList.find(addr1)
+without checking for end(), which is undefined behaviour for group
+addresses and for peers missing from the list. Only hold the frame for a
+known, dozing unicast peer.
+
+S1gRawCtr::LookupLastTransmission fell off the end of a non-void function
+(NS_ASSERT on a string literal is always true). Abort with a message and
+return end().
+
+TcpClient and TCPFirmwareServer released new[] buffers with delete;
+use delete[].
+---
+ scratch/test/TCPFirmwareServer.cc    |  2 +-
+ src/applications/model/tcp-client.cc |  8 ++++----
+ src/wifi/model/ap-wifi-mac.cc        | 19 ++++++++++++++++++-
+ src/wifi/model/edca-txop-n.cc        |  5 ++++-
+ src/wifi/model/s1g-raw-control.cc    |  3 ++-
+ 5 files changed, 29 insertions(+), 8 deletions(-)
+
+diff --git a/scratch/test/TCPFirmwareServer.cc b/scratch/test/TCPFirmwareServer.cc
+index 57a78f44e..70f640539 100644
+--- a/scratch/test/TCPFirmwareServer.cc
++++ b/scratch/test/TCPFirmwareServer.cc
+@@ -113,7 +113,7 @@ void TCPFirmwareServer::SendFirmwareBlock(Address from) {
+ 			buf[i] = i % 256;
+ 		Write(from, buf, firmwareBlockSize);
+ 		WriteString(from, "~~~", true);
+-		delete buf;
++		delete[] buf;
+ 	}
+ }
+ 
+diff --git a/src/applications/model/tcp-client.cc b/src/applications/model/tcp-client.cc
+index 4deeb8cab..2c6dcabfd 100755
+--- a/src/applications/model/tcp-client.cc
++++ b/src/applications/model/tcp-client.cc
+@@ -267,7 +267,7 @@ void TcpClient::ReceivePacket(Ptr<Socket> socket) {
+ 		packet->CopyData(buf, packet->GetSize());
+ 		for(uint32_t i = 0; i < packet->GetSize(); i++)
+ 			rxBuffer.push((char)buf[i]);
+-		delete buf;
++		delete[] buf;
+ 
+ 		OnDataReceived();
+ 	}
+@@ -286,7 +286,7 @@ void TcpClient::Write(char* data, int size) {
+ 			txBuffer.pop();
+ 		}
+ 		Send(block, m_size);
+-		delete block;
++		delete[] block;
+ 	}
+ }
+ 
+@@ -316,7 +316,7 @@ void TcpClient::Flush() {
+ 			txBuffer.pop();
+ 		}
+ 		Send(block, size);
+-		delete block;
++		delete[] block;
+ 	}
+ }
+ 
+@@ -326,7 +326,7 @@ std::string TcpClient::ReadString(int size) {
+ 	char* buf = new char[size];
+ 	int nrOfBytesRead = Read(buf, size);
+ 	auto msg = std::string(buf,nrOfBytesRead);
+-	delete buf;
++	delete[] buf;
+ 
+ 	//std::cout << "C: Read string (length: " << std::to_string((int)msg.size()) << ") '" << msg << "' " << std::endl;
+ 	return msg;
+diff --git a/src/wifi/model/ap-wifi-mac.cc b/src/wifi/model/ap-wifi-mac.cc
+index 78cbdad11..dd6386738 100644
+--- a/src/wifi/model/ap-wifi-mac.cc
++++ b/src/wifi/model/ap-wifi-mac.cc
+@@ -480,8 +480,25 @@ ApWifiMac::ForwardDown (Ptr<const Packet> packet, Mac48Address from,
+   hdr.SetDsNotTo ();
+ 
+   int aid = 0;
+-  if (!to.IsBroadcast ())
++  // Group addresses (broadcast and multicast, e.g. IPv6 33:33:xx:xx:xx:xx) have no AID. For unicast,
++  // drop frames to stations that are not associated: the AID search below never terminates for a
++  // MAC address that is not in m_AidToMacAddr (it keeps dereferencing find () == end ()).
++  if (!to.IsGroup ())
+   {
++	  bool known = false;
++	  for (std::map<uint16_t, Mac48Address>::const_iterator it = m_AidToMacAddr.begin (); it != m_AidToMacAddr.end (); ++it)
++	    {
++	      if (it->second == to)
++	        {
++	          known = true;
++	          break;
++	        }
++	    }
++	  if (!known)
++	    {
++	      NS_LOG_DEBUG ("AP drops downlink to non-associated " << to);
++	      return;
++	    }
+ 	  /*for (auto it=m_AidToMacAddr.begin(); it != m_AidToMacAddr.end(); ++it){
+ 		  if (m_AidToMacAddr.find(aid)->second == to)
+ 			  break;
+diff --git a/src/wifi/model/edca-txop-n.cc b/src/wifi/model/edca-txop-n.cc
+index f2f369748..e7dde2f6b 100644
+--- a/src/wifi/model/edca-txop-n.cc
++++ b/src/wifi/model/edca-txop-n.cc
+@@ -554,7 +554,10 @@ EdcaTxopN::NotifyAccessGranted (void)
+           
+           //while (1)
+            // {
+-              if (!(!m_sleepList.find(m_currentHdr.GetAddr1())->second || m_sleepList.size ()== 0)) // "m_sleepList.size ()== 0" for non-ap stations
++              // Only hold the frame for a known, dozing unicast peer; find () returns end () for group
++              // addresses and for stations missing from m_sleepList, which must not be dereferenced
++              std::map<Mac48Address, bool>::const_iterator sleepIt = m_sleepList.find (m_currentHdr.GetAddr1 ());
++              if (!m_currentHdr.GetAddr1 ().IsGroup () && sleepIt != m_sleepList.end () && sleepIt->second)
+               // no sleep 
+                 {
+             	  return;
+diff --git a/src/wifi/model/s1g-raw-control.cc b/src/wifi/model/s1g-raw-control.cc
+index 4330d1673..2ed23c7d3 100644
+--- a/src/wifi/model/s1g-raw-control.cc
++++ b/src/wifi/model/s1g-raw-control.cc
+@@ -818,7 +818,8 @@ S1gRawCtr::LookupLastTransmission (uint16_t aid)
+         }
+     }
+ 
+-  NS_ASSERT ("ERROR OCUURS");
++  NS_FATAL_ERROR ("S1gRawCtr::LookupLastTransmission: AID " << aid << " not found");
++  return m_lastTransmissionList.end ();
+ }
+ 
+ 
+-- 
+2.43.0
+
