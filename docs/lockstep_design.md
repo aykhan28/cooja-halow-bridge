@@ -45,8 +45,10 @@ Faz 1B'deki **tunslip6, tun0, tap-ns3, TapBridge ve kernel yönlendirmesi kalkar
   (bir sonraki pencerenin başı) teslim anı henüz geçmemiştir → sıfır nedensellik hatası (muhafazakâr PDES).
   Δ > L seçilirse `t_rx < T+Δ` olabilir; o durumda alıcı `max(t_rx, T+Δ)` anına planlar ve broker
   `late_us` istatistiği tutar (hata ≤ Δ − L).
-- Varsayılan **Δ = L = 1000 µs** → 60 s için 60 000 tur. ZMQ yerel tur maliyeti ~50–150 µs ⇒ ek yük ~3–9 s
-  (koşu wall-clock'tan bağımsız, sadece süre). Faz 2.3'te olay-güdümlü atlama (§7) ile azaltılır.
+- Varsayılan **Δ = L = 1000 µs** → 60 s için 60 000 tur. **Ölçüm (Faz 2.1, `logs/broker-bench.log`):** broker + iki
+  Python sahte istemci *aynı süreçte* (GIL paylaşımlı 3 thread, ipc) → **243 µs/tur, 60 s sanal = 14.6 s duvar**;
+  bu üst sınırdır (gerçek istemciler ayrı süreç: Java/C++). Sonuçlar duvar saatinden bağımsızdır, yalnız koşu süresi
+  etkilenir. Gerekirse Δ=L büyütülür veya olay-güdümlü atlama (§7) kullanılır.
 
 ## 4. Protokol v2 (`bridge/protocol.py` genişletmesi)
 
@@ -60,9 +62,9 @@ Tek çerçeveli UTF-8 JSON (hata ayıklanabilirlik); paket baytı `hex`. (Perfor
 | `BYE` | iki yön | `{reason}` |
 
 Kurallar:
-1. Broker paketleri **IPv6 hedef adresinin** önekine göre (HELLO'daki `prefixes`) yönlendirir; IPv6 başlığını
+1. Broker paketleri **IPv6 hedef adresinin** önekine göre (HELLO'daki `prefixes`, iç içe önekte en uzun eşleşme; aynı önek iki istemcide → hata) yönlendirir; IPv6 başlığını
    kendisi ayrıştırır (src/dst log için). Eşleşmeyen hedef → `drop_noroute` sayacı.
-2. Paketler yalnızca pencere sınırında, `ADVANCE` içinde teslim edilir (anlık `PKT` iletimi kaldırılır) →
+2. Paketler yalnızca pencere sınırında, `t_rx`'i içeren pencerenin `ADVANCE`'ında teslim edilir (anlık `PKT` iletimi kaldırıldı; L > Δ ise paket broker'da bekler) →
    teslim sırası deterministik: (t_rx_us, gönderen adı, gönderen içi sıra).
 3. `READY.t_us ≠ until_us` → protokol hatası, koşu durur (sessiz kayma yok).
 4. Broker her pencere için `logs/run-*/lockstep.csv`'ye `T, wall_ns, n_pkts_c2n, n_pkts_n2c, late_us` yazar
@@ -131,7 +133,7 @@ HELLO; loop { ADVANCE ← recv;  for p in pkts: Simulator::Schedule(t_rx − Now
     Faz 1B'de AP'nin ND sorularını host kernel'i (tap) yanıtlıyordu; lockstep'te ghost STA'nın arkasında IP yığını
     yok → AP'nin next-hop'u için PERMANENT kayıt artık **zorunlu**. Ters yönde ghost STA, Cooja'dan gelen IPv6
     paketini ND yapmadan doğrudan `apMac`'e gönderir. AP'nin multicast ND'si ghost tarafından broker'a iletilmez (filtre).
-- **ZMQ bağlama:** sistemde `libzmq3-dev` yok (`/usr/include/zmq.h` yok; sudo gerekir). Seçenekler:
+- **ZMQ bağlama:** ~~sistemde `libzmq3-dev` yok~~ → Faz 2.0'da kuruldu (4.3.5, `zmq.h` + `zmq.hpp`); seçenek 2 geçerli. Tarihî seçenekler:
   1. **Önerilen:** libzmq'yu kaynak koddan `third_party/libzmq` altına CMake ile derle (sudo yok), cppzmq tek başlık;
      `scripts/waf.sh` `CXXFLAGS_EXTRA += -I…/include`, `LINKFLAGS_EXTRA += -L…/lib -lzmq -Wl,-rpath,…`.
      (`wscript:721-743` scratch alt-`wscript`'lerini okumadığından bağlama `*_EXTRA` ile yapılır.)
@@ -149,9 +151,9 @@ Cooja mote'larının sürekli zamanlayıcıları yüzünden kazanç sınırlı; 
 
 | # | İş | Çıktı / kabul ölçütü |
 |---|---|---|
-| 2.0 | Bağımlılıklar: `scripts/fetch_deps.sh` (JeroMQ jar, libzmq kaynak → `third_party/libzmq` derleme) | `third_party/` altında; ağ ad alanı dışında tek sefer |
-| 2.1 | `bridge/protocol.py` v2 + `sync_broker.py` (ADVANCE içinde toplu teslim, önek yönlendirme, `lockstep.csv`, READY.t doğrulaması) | birim testleri: 3 pencere, iki yön paket, `late_us`, yanlış t → hata |
-| 2.2a | `bridge/fake_client.py` (Python, iki sahte simülatör) | broker'ı simülatörsüz uçtan uca test |
+| 2.0 ✅ | Bağımlılıklar: sistem `libzmq3-dev` 4.3.5 (+`zmq.hpp`); `waf.sh` `LINKFLAGS_EXTRA=-Wl,--no-as-needed -lzmq` (yalın `-lzmq` `--as-needed` ile düşüyor); `scratch/zmq_smoke.cc` ✓. `scripts/fetch_deps.sh`: JeroMQ 0.6.0 + jnacl 1.0.0 (SHA-1 doğrulamalı) → `third_party/jeromq/`; `JeromqSmoke.java` DEALER ↔ pyzmq ROUTER ✓ | libzmq kaynak derlemesi gereksiz kaldı |
+| 2.1 ✅ | `bridge/protocol.py` v2 + `sync_broker.py` (soketsiz `LockstepCore` + ZMQ `run()`; toplu teslim, en uzun önek yönlendirme, t_rx'i içeren pencerede teslim, `late_us`, `--trace` JSONL / `--csv`) | `tests/test_sync_broker.py` 12 test ✓ (çift yönlü echo RTT = 2L+proc tam; aynı seed → iz bayt-bayt aynı) |
+| 2.2a ✅ | `bridge/fake_client.py` (ayrık olaylı sahte simülatör: source / echo) | 2.1 testlerinde kullanılıyor |
 | 2.2b | ns-3 `halow_lockstep.cc` + waf bağlama | sahte Cooja istemcisiyle: ping benzeri IPv6 paketi STA→AP→STA, `Now()==until` her turda |
 | 2.2c | Cooja `LockstepPlugin` + `mvp_lockstep.csc` (speedlimit yok) | sahte ns-3 istemcisiyle: `?P/!P` el sıkışması, BR TSCH başlıyor, IPv6 çerçeveleri broker'da görünüyor |
 | 2.3 | Entegrasyon: `scripts/run_lockstep.sh [sim_s] [--delta-us] [--link-delay-us]` | 60 s **sanal** koşu; `analysis/analyze_mvp.py --lockstep` PDR/RTT |

@@ -12,4 +12,7 @@ sed -i 's/^\(\s*\)raise StopIteration$/\1return/' .waf3-*/waflib/Node.py
 for f in "$ROOT"/ns3-side/scratch/*.cc; do [ -e "$f" ] && install -m644 "$f" scratch/; done
 # GCC 13: -Werror ile hataya dönen yeni uyarıları kapat; gerçek UB olan return-type hata kalır (configure sırasında okunur)
 export CXXFLAGS_EXTRA="${CXXFLAGS_EXTRA:--Wno-error -Werror=return-type}"
+# Faz 2 lockstep: sistem libzmq (libzmq3-dev). waf LINKFLAGS'ı nesnelerden ÖNCE koyar ve Ubuntu ld
+# varsayılan --as-needed olduğundan yalın -lzmq düşürülür ("undefined reference to zmq_*") -> --no-as-needed.
+export LINKFLAGS_EXTRA="${LINKFLAGS_EXTRA:--Wl,--no-as-needed -lzmq}"
 PYTHONHASHSEED=0 PYTHONPATH="$ROOT/ns3-side/pyshim${PYTHONPATH:+:$PYTHONPATH}" exec python3 -W ignore::SyntaxWarning ./waf "$@"

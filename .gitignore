@@ -40,3 +40,6 @@ venv/
 
 # Claude yerel ayarları
 .claude/settings.local.json
+
+# Kullanıcıya ait yerel dosya
+ssss.txt
