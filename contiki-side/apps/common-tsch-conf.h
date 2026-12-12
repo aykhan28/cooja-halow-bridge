@@ -1,9 +1,9 @@
-/* cooja-halow-bridge: TSCH + RPL ortak ayarları (BR ve sender aynı ayarları kullanmalı). */
+/* cooja-halow-bridge: shared TSCH + RPL settings (BR and sender must use the same settings). */
 #ifndef COMMON_TSCH_CONF_H_
 #define COMMON_TSCH_CONF_H_
 
 #define IEEE802154_CONF_PANID 0x81a5
-/* Cooja'da hızlı katılım için tek kanal (tests/17-tun-rpl-br/02-...-tsch.csc ile aynı) */
+/* Single channel for fast join in Cooja (same as tests/17-tun-rpl-br/02-...-tsch.csc) */
 #define TSCH_CONF_DEFAULT_HOPPING_SEQUENCE TSCH_HOPPING_SEQUENCE_1_1
 #define TSCH_SCHEDULE_CONF_DEFAULT_LENGTH 3
 #define TSCH_CONF_AUTOSTART 1

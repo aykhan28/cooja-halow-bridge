@@ -1,8 +1,8 @@
-# Dış bağımlılıklar (third_party/ altına klonlanır, repoya girmez)
+# External dependencies (cloned under third_party/, not committed)
 third_party/*
 !third_party/.gitkeep
 
-# Loglar ve simülasyon çıktıları
+# Logs and simulation outputs
 logs/*
 !logs/.gitkeep
 *.log
@@ -11,7 +11,7 @@ logs/*
 *.pcapng
 *.tr
 
-# Build çıktıları
+# Build outputs
 build/
 cmake-build-*/
 .gradle/
@@ -32,15 +32,15 @@ __pycache__/
 venv/
 .pytest_cache/
 
-# Editör / OS
+# Editor / OS
 .vscode/
 .idea/
 *.swp
 .DS_Store
 
-# Claude yerel ayarları
+# Claude local settings
 .claude/settings.local.json
 
-# Kullanıcıya ait yerel dosya
+# User-local scratch file
 ssss.txt
 contiki-side/cooja-lockstep/lib/

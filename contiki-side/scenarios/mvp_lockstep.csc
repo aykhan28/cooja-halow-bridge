@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- cooja-halow-bridge Faz 2.3 lockstep: mvp_1br_3tsch ile aynı ağ; BR seri hattı tunslip6/SerialSocket yerine
-     LockstepBridgePlugin ile broker'a bağlı (sanal zaman, speedlimit yok). @...@ alanları scripts/run_lockstep.sh doldurur.
-     Faz 1B: 1 TSCH+RPL border router + 3 tsch-udp-sender.
-     Topoloji (UDGM 50 m): BR(0,0), n2(30,0), n3(0,30) tek atlama; n4(60,0) yalnızca n2 üzerinden. -->
+<!-- cooja-halow-bridge Phase 2.3 lockstep: same network as mvp_1br_3tsch; the BR serial line is connected to the
+     broker by LockstepBridgePlugin instead of tunslip6/SerialSocket (virtual time, no speed limit).
+     The @...@ fields are filled in by scripts/run_lockstep.sh.
+     Phase 1B network: 1 TSCH+RPL border router + 3 tsch-udp-sender.
+     Topology (UDGM 50 m): BR(0,0), n2(30,0), n3(0,30) one hop; n4(60,0) reachable only via n2. -->
 <simconf version="2023090101">
   <simulation>
     <title>mvp_lockstep</title>

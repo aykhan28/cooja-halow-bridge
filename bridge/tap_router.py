@@ -1,18 +1,18 @@
-"""Faz 1B host ağ köprüsü: tunslip6 `tun0` (Contiki, fd00::/64) <-> ns-3 TapBridge `tap-ns3` (fd01::/64).
+"""Phase 1B host network bridge: tunslip6 `tun0` (Contiki, fd00::/64) <-> ns-3 TapBridge `tap-ns3` (fd01::/64).
 
-Varsayılan tasarım yönlendirmelidir (routed); NDP proxy gerekmez:
-    TSCH düğümü --RPL--> BR --SLIP--> tunslip6/tun0 --kernel fwd--> tap-ns3 ==TapBridge== STA ~~802.11ah~~ AP
+The default design is routed; no NDP proxy is needed:
+    TSCH node --RPL--> BR --SLIP--> tunslip6/tun0 --kernel fwd--> tap-ns3 ==TapBridge== STA ~~802.11ah~~ AP
     AP default route -> fd01::2 (host tap); host fd00::/64 -> tun0.
 
-`--ndp-proxy ADDR...` tek-prefix varyantı içindir (ns-3 tarafı Contiki adreslerini on-link sanırsa):
-host, verilen adresler için ilgili arayüzde Neighbor Advertisement verir (proxy_ndp=1 + `ip -6 neigh add proxy`).
+`--ndp-proxy ADDR...` is for the single-prefix variant (if the ns-3 side treats Contiki addresses as on-link):
+the host sends Neighbor Advertisements on the relevant interface for the given addresses (proxy_ndp=1 + `ip -6 neigh add proxy`).
 
-Komutlar root/CAP_NET_ADMIN ister. `scripts/run_all.sh` bunları `unshare -rn` ile açılan izole bir
-kullanıcı+ağ ad alanında çalıştırır; host ağına dokunulmaz, sudo gerekmez.
+Commands require root/CAP_NET_ADMIN. `scripts/run_all.sh` runs them inside an isolated
+user+network namespace opened with `unshare -rn`; the host network is untouched and sudo is not required.
 
-    python3 -m bridge.tap_router plan                 # komutları göster
-    python3 -m bridge.tap_router setup-tap --apply    # tap-ns3'ü STA MAC'i ile yarat, adres ver
-    python3 -m bridge.tap_router routes --apply       # tun0 hazır olduktan sonra yönlendirme (+ ndp proxy)
+    python3 -m bridge.tap_router plan                 # show commands
+    python3 -m bridge.tap_router setup-tap --apply    # create tap-ns3 with STA MAC and assign address
+    python3 -m bridge.tap_router routes --apply       # configure routes (+ ndp proxy) once tun0 is ready
     python3 -m bridge.tap_router teardown --apply
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ def cmds_setup_tap(a) -> list[str]:
     return [
         "sysctl -qw net.ipv6.conf.all.forwarding=1",
         f"ip tuntap add dev {a.tap} mode tap",
-        # UseLocal: tap MAC == ns-3 STA MAC (aksi halde AP'nin AID/MAC tablosu bozulur)
+        # UseLocal: tap MAC == ns-3 STA MAC (otherwise the AP's AID/MAC table breaks)
         f"ip link set dev {a.tap} address {a.sta_mac}",
         f"ip link set dev {a.tap} mtu {a.mtu}",
         f"ip link set dev {a.tap} up",
@@ -38,7 +38,7 @@ def cmds_setup_tap(a) -> list[str]:
 
 def cmds_routes(a) -> list[str]:
     c = [
-        # tunslip6 tun0'a fd00::1/64 verir; rota yine de açıkça yazılır (idempotent)
+        # tunslip6 assigns fd00::1/64 to tun0; write the route explicitly anyway (idempotent)
         f"ip -6 route replace {a.contiki_prefix} dev {a.tun}",
         f"ip -6 route replace {a.ns3_prefix} dev {a.tap}",
     ]
@@ -86,8 +86,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ns3-prefix", default="fd01::/64")
     ap.add_argument("--tap-addr", default="fd01::2/64")
     ap.add_argument("--ndp-proxy", nargs="*", default=[], metavar="ADDR")
-    ap.add_argument("--wait-tun", type=float, default=30.0, help="routes: tun0 için bekleme (s)")
-    ap.add_argument("--apply", action="store_true", help="komutları çalıştır (root/CAP_NET_ADMIN)")
+    ap.add_argument("--wait-tun", type=float, default=30.0, help="routes: wait timeout for tun0 (s)")
+    ap.add_argument("--apply", action="store_true", help="execute commands (root/CAP_NET_ADMIN)")
     a = ap.parse_args(argv)
 
     if a.action == "plan":
@@ -100,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
         return run(cmds_setup_tap(a), a.apply)
     if a.action == "routes":
         if a.apply and not wait_iface(a.tun, a.wait_tun):
-            print(f"! {a.tun} {a.wait_tun}s içinde oluşmadı (tunslip6 bağlandı mı?)", file=sys.stderr)
+            print(f"! {a.tun} did not appear within {a.wait_tun}s (is tunslip6 connected?)", file=sys.stderr)
             return 3
         return run(cmds_routes(a), a.apply)
     return run(cmds_teardown(a), a.apply, tolerant=True)

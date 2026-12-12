@@ -1,204 +1,231 @@
-# Faz 2 Tasarımı: ZeroMQ Lockstep Sanal Saat Senkronizasyonu
+# Phase 2 Design: ZeroMQ Lockstep Virtual Clock Synchronization
 
-Durum: **tasarım** (Faz 1B üzerine). Kritik iddialar kaynakta ayrıca doğrulandı (§9).
+Status: **design** (on top of Phase 1B). Critical claims were independently verified in source (§9).
 
-## 1. Neden
+## 1. Why
 
-Faz 1B real-time eşlemede (bkz. `architecture.md` §7.3) Cooja 62 s'de **−2.0 s** geride kaldı (iki duraksama,
-toplam 2.3 s) ve aynı anda ns-3 `RealtimeSimulatorImpl` **342 ms** gecikti. Ölçülen uçtan uca gecikme bu yüzden
-host artefaktı içerebiliyor. Lockstep'te iki simülatör de **yalnızca sanal zamanda** ilerler; duvar saati,
-CPU yükü ve WSL/JVM duraksamaları sonuçları etkilemez ve koşular tekrarlanabilir (deterministik) olur.
+In Phase 1B real-time coupling (see `architecture.md` §7.3), Cooja fell behind by **−2.0 s** over 62 s (two stalls,
+2.3 s total) and at the same time ns-3 `RealtimeSimulatorImpl` lagged by **342 ms**. Measured end-to-end latency
+can therefore contain host artifacts. Under lockstep, both simulators advance **strictly in virtual time**; wall-clock time,
+CPU load, and WSL/JVM stalls do not affect results, and runs become reproducible (deterministic).
 
-## 2. Mimari
+## 2. Architecture
 
 ```
               ┌──────────────────────── bridge/sync_broker.py (ZMQ ROUTER, tcp://127.0.0.1:5555) ──────────────────────┐
-              │  T ← 0; döngü: ADVANCE{until=T+Δ, pkts=[önceki pencerede biriken, hedefe göre]} → iki istemci           │
-              │                READY{t_us=until, pkts=[bu pencerede çıkan]} ← iki istemci;  T ← until                   │
+              │  T ← 0; loop: ADVANCE{until=T+Δ, pkts=[queued from previous window, by dst]} → both clients            │
+              │               READY{t_us=until, pkts=[emitted in this window]} ← both clients;  T ← until              │
               └───────────────▲──────────────────────────────────────────────────────────────▲─────────────────────────┘
-                  ZMQ DEALER  │ (JeroMQ, saf Java)                                ZMQ DEALER  │ (libzmq / cppzmq)
-┌─────────────────────────────┴───────────────────┐               ┌───────────────────────────┴──────────────────────────────┐
+                  ZMQ DEALER  │ (JeroMQ, pure Java)                              ZMQ DEALER  │ (libzmq / cppzmq)
+┌─────────────────────────────┴───────────────────┐               ┌──────────────────────────┴───────────────────────────────┐
 │ Cooja (--no-gui, speedlimit=null)               │               │ ns-3 halow_lockstep (DefaultSimulatorImpl)               │
 │  LockstepPlugin (SIM_CONTROL_PLUGIN)            │               │  main(): while: recv ADVANCE → inject pkts →             │
-│   · BarrierEvent(until) sim thread'i bloklar    │               │          Simulator::Stop(until−Now) ; Simulator::Run()   │
-│   · BR seri çıkışı → SLIP deframe → PKT (IPv6)  │               │          → READY{t, pkts}                                │
+│   · BarrierEvent(until) blocks sim thread       │               │          Simulator::Stop(until−Now) ; Simulator::Run()   │
+│   · BR serial output → SLIP deframe → PKT (IPv6)│               │          → READY{t, pkts}                                │
 │   · PKT → SLIP encode → BR ContikiRS232.writeByte│              │  Ghost STA: WifiNetDevice::Send(ipv6, apMac, 0x86DD)     │
-│   · "?P" → "!P"+fd00::/64 (tunslip6'nın işi)    │               │             promisc rx (dst=STA MAC|grup) → PKT          │
-│  TSCH+RPL BR + 3 tsch-udp-sender                │               │  AP: IPv6 echo (Faz 1B ile aynı)                         │
+│   · "?P" → "!P"+fd00::/64 (tunslip6's job)      │               │             promisc rx (dst=STA MAC|group) → PKT         │
+│  TSCH+RPL BR + 3 tsch-udp-sender                │               │  AP: IPv6 echo (same as Phase 1B)                        │
 └─────────────────────────────────────────────────┘               └──────────────────────────────────────────────────────────┘
 ```
 
-Faz 1B'deki **tunslip6, tun0, tap-ns3, TapBridge ve kernel yönlendirmesi kalkar**; IPv6 paketleri broker
-üzerinden `PKT` olarak taşınır. Host IP yığını yolda olmadığı için ND/NDP proxy ve ağ ad alanı gerekmez
-(`run_all.sh --lockstep` yine `unshare` ile çalıştırılabilir ama CAP_NET_ADMIN gerekmez).
+Phase 1B's **tunslip6, tun0, tap-ns3, TapBridge, and kernel routing are removed**; IPv6 packets are transported
+as `PKT` through the broker. Because the host IP stack is no longer in the path, ND/NDP proxy and a network namespace
+are unnecessary (`run_all.sh --lockstep` can still run under `unshare`, but CAP_NET_ADMIN is not needed).
 
-## 3. Zaman Semantiği
+## 3. Time Semantics
 
-- Birim: **µs**, ortak orijin: her iki simülasyonun t=0'ı (Cooja `getSimulationTime()`, ns-3 `Now().GetMicroSeconds()`).
-- Pencere: **yarı açık [T, T+Δ)**. Gerekçe: her iki tarafta bariyer/Stop olayı `until` anına *önceden* planlanır;
-  Cooja `EventQueue` (zaman, ekleme sırası) ve ns-3 `Scheduler` (ts, uid) aynı ts'de FIFO olduğundan, pencere
-  sırasında `until` anına sonradan planlanan olaylar bir sonraki pencerede çalışır. İki tarafta da aynı kural → tutarlı.
-- **Bağlantı gecikmesi L (lookahead):** Cooja BR seri hattı ↔ ns-3 STA arasındaki "kablo" sabit gecikme
-  L ile modellenir (varsayılan **L = 1 ms**, `--link-delay-us`). Pakette çıkış zamanı `t_tx` taşınır; alıcı
-  `t_rx = t_tx + L` anına planlar.
-- **Kesinlik koşulu: Δ ≤ L.** t_tx ∈ [T, T+Δ) ⇒ t_rx = t_tx + L ≥ T + Δ, yani paket alıcıya ulaştığında
-  (bir sonraki pencerenin başı) teslim anı henüz geçmemiştir → sıfır nedensellik hatası (muhafazakâr PDES).
-  Δ > L seçilirse `t_rx < T+Δ` olabilir; o durumda alıcı `max(t_rx, T+Δ)` anına planlar ve broker
-  `late_us` istatistiği tutar (hata ≤ Δ − L).
-- Varsayılan **Δ = L = 1000 µs** → 60 s için 60 000 tur. **Ölçüm (Faz 2.1, `logs/broker-bench.log`):** broker + iki
-  Python sahte istemci *aynı süreçte* (GIL paylaşımlı 3 thread, ipc) → **243 µs/tur, 60 s sanal = 14.6 s duvar**;
-  bu üst sınırdır (gerçek istemciler ayrı süreç: Java/C++). Sonuçlar duvar saatinden bağımsızdır, yalnız koşu süresi
-  etkilenir. Gerekirse Δ=L büyütülür veya olay-güdümlü atlama (§7) kullanılır.
+- Unit: **µs**, common origin: t=0 of both simulations (Cooja `getSimulationTime()`, ns-3 `Now().GetMicroSeconds()`).
+- Window: **half-open [T, T+Δ)**. Rationale: on both sides, the barrier/Stop event is scheduled at `until` *in advance*;
+  since Cooja `EventQueue` (time, insertion order) and ns-3 `Scheduler` (ts, uid) are FIFO at identical timestamps, events
+  scheduled later at `until` during the window execute in the next window. Same rule on both sides → consistent.
+- **Link delay L (lookahead):** The "wire" between the Cooja BR serial line ↔ ns-3 STA is modeled with a fixed delay
+  L (default **L = 1 ms**, `--link-delay-us`). Each packet carries its transmit timestamp `t_tx`; the receiver
+  schedules it at `t_rx = t_tx + L`.
+- **Exactness condition: Δ ≤ L.** t_tx ∈ [T, T+Δ) ⇒ t_rx = t_tx + L ≥ T + Δ, so when the packet reaches the receiver
+  (start of the next window), its delivery time has not yet passed → zero causality error (conservative PDES).
+  If Δ > L is chosen, `t_rx < T+Δ` can occur; in that case, the receiver schedules at `max(t_rx, T+Δ)` and the broker
+  records a `late_us` statistic (error ≤ Δ − L).
+- Default **Δ = L = 1000 µs** → 60 000 rounds for 60 s. **Measurement (Phase 2.1, `logs/broker-bench.log`):** broker + two
+  Python fake clients *in the same process* (3 GIL-sharing threads, ipc) → **243 µs/round, 60 s virtual = 14.6 s wall**;
+  this is an upper bound (real clients are separate processes: Java/C++). Results are independent of wall-clock time; only
+  run duration is affected. If needed, Δ=L can be increased or event-driven skipping (§7) can be used.
 
-## 4. Protokol v2 (`bridge/protocol.py` genişletmesi)
+## 4. Protocol v2 (`bridge/protocol.py` extension)
 
-Tek çerçeveli UTF-8 JSON (hata ayıklanabilirlik); paket baytı `hex`. (Performans gerekirse v3: ZMQ multipart, ham bayt.)
+Single-frame UTF-8 JSON (for debuggability); packet bytes in `hex`. (If performance is needed, v3: ZMQ multipart, raw bytes.)
 
-| Mesaj | Yön | Gövde |
+| Message | Direction | Payload |
 |---|---|---|
-| `HELLO` | istemci→broker | `{name, proto:2, prefixes:["fd00::/64"]}` — istemcinin sahip olduğu IPv6 önekleri |
-| `ADVANCE` | broker→istemci | `{until_us, pkts:[{t_tx_us, t_rx_us, src, dst, data_hex}]}` — bu istemciye yönelen paketler |
-| `READY` | istemci→broker | `{name, t_us, pkts:[{t_tx_us, data_hex}], next_event_us?}` |
-| `BYE` | iki yön | `{reason}` |
+| `HELLO` | client→broker | `{name, proto:2, prefixes:["fd00::/64"]}` — IPv6 prefixes owned by the client |
+| `ADVANCE` | broker→client | `{until_us, pkts:[{t_tx_us, t_rx_us, src, dst, data_hex}]}` — packets destined for this client |
+| `READY` | client→broker | `{name, t_us, pkts:[{t_tx_us, data_hex}], next_event_us?}` |
+| `BYE` | bidirectional | `{reason}` |
 
-Kurallar:
-1. Broker paketleri **IPv6 hedef adresinin** önekine göre (HELLO'daki `prefixes`, iç içe önekte en uzun eşleşme; aynı önek iki istemcide → hata) yönlendirir; IPv6 başlığını
-   kendisi ayrıştırır (src/dst log için). Eşleşmeyen hedef → `drop_noroute` sayacı.
-2. Paketler yalnızca pencere sınırında, `t_rx`'i içeren pencerenin `ADVANCE`'ında teslim edilir (anlık `PKT` iletimi kaldırıldı; L > Δ ise paket broker'da bekler) →
-   teslim sırası deterministik: (t_rx_us, gönderen adı, gönderen içi sıra).
-3. `READY.t_us ≠ until_us` → protokol hatası, koşu durur (sessiz kayma yok).
-4. Broker her pencere için `logs/run-*/lockstep.csv`'ye `T, wall_ns, n_pkts_c2n, n_pkts_n2c, late_us` yazar
-   (sanal/duvar oranı ve darboğaz analizi).
+Rules:
+1. The broker routes packets by the prefix of the **IPv6 destination address** (`prefixes` from HELLO, longest-prefix match for nested prefixes; identical prefix on two clients → error); it parses the IPv6 header
+   itself (for src/dst logging). Unmatched destination → `drop_noroute` counter.
+2. Packets are delivered only at window boundaries, in the `ADVANCE` of the window containing `t_rx` (immediate `PKT` forwarding removed; if L > Δ, the packet waits in the broker) →
+   deterministic delivery order: (t_rx_us, sender name, per-sender sequence).
+3. `READY.t_us ≠ until_us` → protocol error, run halts (no silent drift).
+4. For each window, the broker writes `T, wall_ns, n_pkts_c2n, n_pkts_n2c, late_us` to `logs/run-*/lockstep.csv`
+   (virtual/wall ratio and bottleneck analysis).
 
-Geriye dönük: mevcut `tests/test_sync_broker.py` v1 davranışını test ediyor; v2'de `PKT` anlık iletim testi,
-"ADVANCE içinde toplu teslim" testiyle değiştirilir.
+Backward compatibility: the existing `tests/test_sync_broker.py` tests v1 behavior; in v2, the immediate `PKT` forwarding test
+is replaced by a "batched delivery inside ADVANCE" test.
 
-## 5. Cooja İstemcisi: `contiki-side/cooja-lockstep/` (Java eklentisi)
+## 5. Cooja Client: `contiki-side/cooja-lockstep/` (Java plugin)
 
-**Seçim:** ScriptRunner JS yerine **derlenmiş Java eklentisi** (test edilebilir, JS motoru/parse dönüşümleri ve
-varsayılan 20 dk TIMEOUT'tan bağımsız). Headless'ta en az bir `SIM_CONTROL_PLUGIN` zorunlu olduğundan eklenti bu tipte.
+**Choice:** A **compiled Java plugin** instead of ScriptRunner JS (testable, independent of the JS engine/parse conversions and
+the default 20 min TIMEOUT). Since headless mode requires at least one `SIM_CONTROL_PLUGIN`, the plugin uses this type.
 
-- `LockstepPlugin implements Plugin` — `@PluginType(SIM_CONTROL_PLUGIN)`, kurucu `(Simulation, Cooja)`; ayarlar
-  `.csc` `<plugin_config>`: `broker`, `br_mote_id`, `prefix`, `link_delay_us`.
-- **Başlangıç:** `startPlugin()` içinde `sim.invokeSimulationThread(() -> sim.scheduleEvent(barrier, 0))`;
-  ZMQ `HELLO` gönder, ilk `ADVANCE`'i bekle. `--no-gui`, `setSpeedLimit(null)` yapar; lockstep'te zaten istenen budur
-  (Faz 1B'deki `sim.setSpeedLimit(1.0)` satırı lockstep `.csc`'sinde **olmayacak**).
+- `LockstepPlugin implements Plugin` — `@PluginType(SIM_CONTROL_PLUGIN)`, constructor `(Simulation, Cooja)`; settings
+  in `.csc` `<plugin_config>`: `broker`, `br_mote_id`, `prefix`, `link_delay_us`.
+- **Startup:** inside `startPlugin()`, `sim.invokeSimulationThread(() -> sim.scheduleEvent(barrier, 0))`;
+  send ZMQ `HELLO`, wait for the first `ADVANCE`. `--no-gui` invokes `setSpeedLimit(null)`; that is already what lockstep wants
+  (the `sim.setSpeedLimit(1.0)` line from Phase 1B will **not** be in the lockstep `.csc`).
 - **BarrierEvent extends TimeEvent** — `execute(t)` (sim thread):
-  1. bu pencerede biriken giden paketlerle `READY{t_us=t}` gönder;
-  2. **blokla**: `ADVANCE` bekle (`recv` zaman aşımı 30 s → hata/`stopSimulation`);
-  3. gelen her paket için `t_rx` anına `InjectEvent` planla (Δ ≤ L ise hep ≥ t);
-  4. `sim.scheduleEvent(this, until)`; `BYE` gelirse `sim.stopSimulation()` (headless'ta QUIT = temiz bitiş).
-  Sim thread'i bloklamak güvenli: Cooja tek sim thread kullanır, `delayEvent` ve `LogScriptEngine.stepScript`
-  aynı yöntemi kullanıyor (`Simulation.java:150-183`, `LogScriptEngine.java:135-154`).
-  **Dikkat:** blokluyken `invokeSimulationThread` kuyruğu işlenmez → tüm enjeksiyonlar bariyer/InjectEvent içinde.
-- **BR → broker:** `ContikiRS232` (`mote.getInterfaces().getLog()` → `SerialPort`) üzerinde
-  `getSerialDataTriggers().addTrigger(...)` her baytta sim thread'de çağrılır. SLIP deframe (END=0xC0,
-  ESC=0xDB, ESC_END=0xDC, ESC_ESC=0xDD). Çerçeve sınıflandırma (tunslip6 ile aynı):
-  - ilk bayt `0x6_` → IPv6 → `pending.add({t_tx_us: now, data})`;
-  - `?P` → prefix isteği: hemen `!P` + 8 bayt prefix (`fd00::`) SLIP olarak geri yaz (tunslip6'nın görevi;
-    `tunslip6.c:239-262`, `slip-bridge.c:74-87`). **Bu yanıt gelmeden BR TSCH'yi başlatmaz.**
-  - aksi → BR log metni → Cooja log'una.
-- **broker → BR:** `InjectEvent.execute`: SLIP encode + `serialPort.writeByte(b)` döngüsü.
-  `writeString` **kullanılmaz** (UTF-8 dönüşümü 0x80+ baytlarını bozar); `ContikiRS232` 16 KiB üstünü sessizce
-  düşürür (MTU 1280 için sorun değil).
-- **Derleme:** `cooja.jar`'a karşı `javac` + JeroMQ (`org.zeromq:jeromq`, saf Java, JNI yok). JAR'lar
-  `contiki-side/cooja-lockstep/build/` altında; Cooja'ya `--config=<user.properties>` ile
+  1. send `READY{t_us=t}` with outgoing packets accumulated in this window;
+  2. **block**: wait for `ADVANCE` (`recv` timeout 30 s → error/`stopSimulation`);
+  3. for each incoming packet, schedule an `InjectEvent` at `t_rx` (always ≥ t when Δ ≤ L);
+  4. `sim.scheduleEvent(this, until)`; on `BYE`, call `sim.stopSimulation()` (QUIT in headless = clean exit).
+  Blocking the sim thread is safe: Cooja uses a single sim thread, and `delayEvent` and `LogScriptEngine.stepScript`
+  use the same mechanism (`Simulation.java:150-183`, `LogScriptEngine.java:135-154`).
+  **Caution:** while blocked, the `invokeSimulationThread` queue is not drained → all injections happen inside the barrier/InjectEvent.
+- **BR → broker:** `getSerialDataTriggers().addTrigger(...)` on `ContikiRS232` (`mote.getInterfaces().getLog()` → `SerialPort`)
+  is invoked on every byte on the sim thread. SLIP deframe (END=0xC0,
+  ESC=0xDB, ESC_END=0xDC, ESC_ESC=0xDD). Frame classification (same as tunslip6):
+  - first byte `0x6_` → IPv6 → `pending.add({t_tx_us: now, data})`;
+  - `?P` → prefix request: immediately write back `!P` + 8-byte prefix (`fd00::`) SLIP-encoded (tunslip6's job;
+    `tunslip6.c:239-262`, `slip-bridge.c:74-87`). **Without this reply, the BR does not start TSCH.**
+  - otherwise → BR log text → to the Cooja log.
+- **broker → BR:** `InjectEvent.execute`: SLIP encode + `serialPort.writeByte(b)` loop.
+  `writeString` is **not used** (UTF-8 conversion corrupts bytes 0x80+); `ContikiRS232` silently drops buffers above 16 KiB
+  (not an issue for MTU 1280).
+- **Build:** `javac` against `cooja.jar` + JeroMQ (`org.zeromq:jeromq`, pure Java, no JNI). JARs reside
+  under `contiki-side/cooja-lockstep/build/`; loaded into Cooja via `--config=<user.properties>` with
   `DEFAULT_PROJECTDIRS` / `cooja.config` (`PLUGINS=+…LockstepPlugin`, `JARFILES=+ lockstep.jar jeromq.jar`)
-  üzerinden yüklenir (`.csc` `<project>` etiketi tek başına eklenti yüklemez). Bağımlılık indirme ağ ad alanı
-  **dışında** bir kez yapılır (`scripts/fetch_deps.sh`), koşu çevrimdışıdır. Gradle Java 25 toolchain'i ve
-  `-Werror` kullanılıyor → eklenti ayrı küçük bir Gradle/`javac` projesi, Cooja build'ine dokunulmaz.
+  (a `.csc` `<project>` tag alone does not load plugins). Dependency fetching is performed once **outside** the network
+  namespace (`scripts/fetch_deps.sh`); runs are offline. Gradle uses a Java 25 toolchain and
+  `-Werror` → the plugin is a separate small Gradle/`javac` project, leaving the Cooja build untouched.
 
-## 6. ns-3 İstemcisi: `ns3-side/scratch/halow_lockstep_bridge.cc`
+## 6. ns-3 Client: `ns3-side/scratch/halow_lockstep_bridge.cc`
 
-**Seçim:** `DefaultSimulatorImpl` + `main()` içinde **Stop/Run döngüsü** (çekirdek değişikliği yok, tek thread,
-I/O olay callback'i dışında):
+**Choice:** `DefaultSimulatorImpl` + a **Stop/Run loop** in `main()` (no core modifications, single thread,
+I/O outside event callbacks):
 
 ```
 HELLO; loop { ADVANCE ← recv;  for p in pkts: Simulator::Schedule(t_rx − Now, InjectUplink, p);
               Simulator::Stop(MicroSeconds(until) − Now()); Simulator::Run();   // Now() == until
               READY{t_us=Now, pkts=drain(outbox)} }  BYE → Simulator::Destroy
 ```
-- `Run()` her turda yeniden girilebilir (`m_stop` sıfırlanır, `default-simulator-impl.cc:198`); Stop olayı kuyruğu
-  boş bırakmadığından boş pencerelerde de `Now()` `until`'e ilerler. Kalıcı bitiş için ayrı `shutdown` bayrağı.
-- Alternatifler (değerlendirildi): (a) tek `Run()` + `BarrierEvent` callback içinde bloklayan recv — eşdeğer
-  ama I/O olay içinde; (b) scratch içinde özel `LockstepSimulatorImpl` (18 saf sanal metod, ~300 satır kopya kod)
-  — yalnızca olay-güdümlü atlama için `PeekNext()` gerekirse (§7); (c) `RealtimeSimulatorImpl` + özel
-  Synchronizer — çekirdek yaması gerektirir, **reddedildi**.
-- **Paket taşıma (TapBridge kalkar):**
-  - *Uplink (Cooja→AP):* ghost STA'da `WifiNetDevice::Send(pkt, apMac, 0x86DD)` (`wifi-net-device.cc:276`);
-    STA `SupportsSendFrom()=false` olduğundan `Send`. STA MAC = `02:00:00:00:00:01` (AID=1, RAW grubu) aynen korunur.
-  - *Downlink (AP→Cooja):* STA `SetPromiscReceiveCallback` (`wifi-net-device.cc:386`); `packetType`
-    `PACKET_HOST` veya grup (ND multicast) ve `protocol == 0x86DD` olan çerçeveler → `outbox.push({Now, bytes})`.
-  - AP tarafı Faz 1B ile aynı: link-local elle, default route = STA MAC'ten türetilen link-local, PERMANENT ND kaydı.
-    Faz 1B'de AP'nin ND sorularını host kernel'i (tap) yanıtlıyordu; lockstep'te ghost STA'nın arkasında IP yığını
-    yok → AP'nin next-hop'u için PERMANENT kayıt artık **zorunlu**. Ters yönde ghost STA, Cooja'dan gelen IPv6
-    paketini ND yapmadan doğrudan `apMac`'e gönderir. AP'nin multicast ND'si ghost tarafından broker'a iletilmez (filtre).
-- **ZMQ bağlama:** ~~sistemde `libzmq3-dev` yok~~ → Faz 2.0'da kuruldu (4.3.5, `zmq.h` + `zmq.hpp`); seçenek 2 geçerli. Tarihî seçenekler:
-  1. **Önerilen:** libzmq'yu kaynak koddan `third_party/libzmq` altına CMake ile derle (sudo yok), cppzmq tek başlık;
+- `Run()` is re-entrant on every round (`m_stop` is reset, `default-simulator-impl.cc:198`); because the Stop event keeps
+  the queue non-empty, `Now()` advances to `until` even in empty windows. A separate `shutdown` flag handles permanent exit.
+- Alternatives (evaluated): (a) single `Run()` + blocking recv inside a `BarrierEvent` callback — equivalent
+  but does I/O inside an event; (b) custom `LockstepSimulatorImpl` in scratch (18 pure virtual methods, ~300 lines of boilerplate)
+  — only if `PeekNext()` is needed for event-driven skipping (§7); (c) `RealtimeSimulatorImpl` + custom
+  Synchronizer — requires a core patch, **rejected**.
+- **Packet transport (TapBridge removed):**
+  - *Uplink (Cooja→AP):* `WifiNetDevice::Send(pkt, apMac, 0x86DD)` on the ghost STA (`wifi-net-device.cc:276`);
+    `Send` is used because STA has `SupportsSendFrom()=false`. STA MAC = `02:00:00:00:00:01` (AID=1, RAW group) is kept as-is.
+  - *Downlink (AP→Cooja):* STA `SetPromiscReceiveCallback` (`wifi-net-device.cc:386`); frames with `packetType`
+    `PACKET_HOST` or group (ND multicast) and `protocol == 0x86DD` → `outbox.push({Now, bytes})`.
+  - AP side is identical to Phase 1B: manual link-local, default route = link-local derived from STA MAC, PERMANENT ND entry.
+    In Phase 1B, the host kernel (tap) answered the AP's ND queries; under lockstep there is no IP stack behind the ghost STA
+    → the PERMANENT entry for the AP's next-hop is now **mandatory**. In the reverse direction, the ghost STA sends IPv6
+    packets arriving from Cooja directly to `apMac` without performing ND. The AP's multicast ND is not forwarded to the broker by the ghost (filtered).
+- **ZMQ linkage:** ~~system lacks `libzmq3-dev`~~ → installed in Phase 2.0 (4.3.5, `zmq.h` + `zmq.hpp`); option 2 applies. Historical options:
+  1. **Recommended:** build libzmq from source under `third_party/libzmq` with CMake (no sudo), cppzmq single header;
      `scripts/waf.sh` `CXXFLAGS_EXTRA += -I…/include`, `LINKFLAGS_EXTRA += -L…/lib -lzmq -Wl,-rpath,…`.
-     (`wscript:721-743` scratch alt-`wscript`'lerini okumadığından bağlama `*_EXTRA` ile yapılır.)
-  2. Kullanıcı `sudo apt install libzmq3-dev` çalıştırırsa doğrudan sistem kütüphanesi.
-  3. Yedek: ns-3 tarafı ZMQ yerine düz TCP + satır-JSON; broker'a küçük bir TCP↔ZMQ adaptörü. (Yalnızca 1 ve 2 olmazsa.)
+     (Since `wscript:721-743` does not read scratch sub-`wscript`s, linking is done via `*_EXTRA`.)
+  2. If the user runs `sudo apt install libzmq3-dev`, use the system library directly.
+  3. Fallback: plain TCP + line-JSON on the ns-3 side instead of ZMQ; a small TCP↔ZMQ adapter on the broker. (Only if 1 and 2 fail.)
 
-## 7. Performans: Olay-Güdümlü Atlama (Faz 2.3, opsiyonel)
+## 7. Performance: Event-Driven Skipping (Phase 2.3, optional)
 
-`READY.next_event_us` = istemcinin kuyruğundaki bir sonraki olay zamanı (ns-3: özel `LockstepSimulatorImpl`
-`PeekNext()`; Cooja: `EventQueue`'da peek yok → küçük yama `peekNextTime()` veya atlanır). Broker
-`until = min(next_c, next_n, T+Δmax)` ve uçuşta paket yoksa Δ'yı büyütebilir. **Ancak** TSCH 10 ms slotları ve
-Cooja mote'larının sürekli zamanlayıcıları yüzünden kazanç sınırlı; önce sabit Δ ile ölç, sonra karar ver.
+`READY.next_event_us` = timestamp of the next event in the client's queue (ns-3: custom `LockstepSimulatorImpl`
+`PeekNext()`; Cooja: `EventQueue` has no peek → small patch `peekNextTime()` or skip). The broker can compute
+`until = min(next_c, next_n, T+Δmax)` and enlarge Δ when no packets are in flight. **However**, due to 10 ms TSCH slots and
+continuous timers on Cooja motes, the gain is limited; measure with fixed Δ first, then decide.
 
-## 8. Uygulama Planı (kilometre taşları)
+## 8. Implementation Plan (milestones)
 
-| # | İş | Çıktı / kabul ölçütü |
+| # | Work | Deliverable / acceptance criterion |
 |---|---|---|
-| 2.0 ✅ | Bağımlılıklar: sistem `libzmq3-dev` 4.3.5 (+`zmq.hpp`); `waf.sh` `LINKFLAGS_EXTRA=-Wl,--no-as-needed -lzmq` (yalın `-lzmq` `--as-needed` ile düşüyor); `scratch/zmq_smoke.cc` ✓. `scripts/fetch_deps.sh`: JeroMQ 0.6.0 + jnacl 1.0.0 (SHA-1 doğrulamalı) → `third_party/jeromq/`; `JeromqSmoke.java` DEALER ↔ pyzmq ROUTER ✓ | libzmq kaynak derlemesi gereksiz kaldı |
-| 2.1 ✅ | `bridge/protocol.py` v2 + `sync_broker.py` (soketsiz `LockstepCore` + ZMQ `run()`; toplu teslim, en uzun önek yönlendirme, t_rx'i içeren pencerede teslim, `late_us`, `--trace` JSONL / `--csv`) | `tests/test_sync_broker.py` 12 test ✓ (çift yönlü echo RTT = 2L+proc tam; aynı seed → iz bayt-bayt aynı) |
-| 2.2a ✅ | `bridge/fake_client.py` (ayrık olaylı sahte simülatör: source / echo) | 2.1 testlerinde kullanılıyor |
-| 2.2b ✅ | ns-3 `halow_lockstep_bridge.cc` (DefaultSimulatorImpl + Stop/Run, ZMQ C API DEALER, gömülü mini JSON; hayalet STA `Send` + promisc `RegisterProtocolHandler`) + `scripts/run_lockstep_fake.sh` | 10 s sanal / ~2.9 s duvar: 10 000 pencere, `now_mismatch=0`, `late=0`; uplink 84/84 (assoc @1.509 s öncesi 6 paket `MacTxDrop`), echo 67/84 (downlink kaybı Faz 1B ile aynı oranda, ~%80), RTT med 62 / p95 114 ms. İki koşu: teslim izi, istemci günlüğü, ns-3 olay günlüğü bayt-bayt aynı |
-| 2.3 ✅ (tasarımda 2.2c) | Cooja `halowbridge.LockstepBridgePlugin` (`contiki-side/cooja-lockstep/`, JeroMQ, `scripts/build_cooja_lockstep.sh`) + `contiki-side/scenarios/mvp_lockstep.csc` | `?P/!P` el sıkışması tunslip6'sız ✓; sahte ns-3 echo ile 60 s: 17/17 SLIP→broker, 17/17 echo enjekte, `late=0`, Cooja enjeksiyon kayması 0 µs |
-| 2.4a ✅ | `scripts/run_lockstep.sh [sim_s] [run_dir]` (`NS3=real|fake`, `SEED`, `DELTA_US`, `LINK_US`) + `analysis/analyze_lockstep.py [--compare]` | 60 s sanal ≈ 22–23 s duvar (≈2.7× gerçek zamandan hızlı), ağ ad alanı/sudo gerekmez |
-| 2.4b ✅ | Kabul (seed=1 ×2, seed=2) | uplink PDR 17/17, echo 14/17 (kayıplar halow_downlink), RTT med 106 / p95 212 ms; **saat kayması 0.0 ms** (31 enjeksiyonda planlanan t_rx − gerçekleşen = 0 µs, 3 tarafta 60 000 pencere, bitiş 60 000 000 µs); **seed=1 iki koşu: teslim izi, Cooja olayları, ns-3 olayları, sanal csv bayt-bayt aynı**; seed=2 dördü de farklı |
-| 2.5 | Δ taraması (1/5/10 ms), Faz 1B ile çoklu-seed karşılaştırma, pcap beacon yaması | açık |
+| 2.0 ✅ | Dependencies: system `libzmq3-dev` 4.3.5 (+`zmq.hpp`); `waf.sh` `LINKFLAGS_EXTRA=-Wl,--no-as-needed -lzmq` (bare `-lzmq` gets dropped by `--as-needed`); `scratch/zmq_smoke.cc` ✓. `scripts/fetch_deps.sh`: JeroMQ 0.6.0 + jnacl 1.0.0 (SHA-1 verified) → `third_party/jeromq/`; `JeromqSmoke.java` DEALER ↔ pyzmq ROUTER ✓ | building libzmq from source became unnecessary |
+| 2.1 ✅ | `bridge/protocol.py` v2 + `sync_broker.py` (socketless `LockstepCore` + ZMQ `run()`; batched delivery, longest-prefix routing, delivery in the window containing t_rx, `late_us`, `--trace` JSONL / `--csv`) | `tests/test_sync_broker.py` 12 tests ✓ (bidirectional echo RTT = 2L+proc exact; same seed → trace byte-for-byte identical) |
+| 2.2a ✅ | `bridge/fake_client.py` (discrete-event fake simulator: source / echo) | used in 2.1 tests |
+| 2.2b ✅ | ns-3 `halow_lockstep_bridge.cc` (DefaultSimulatorImpl + Stop/Run, ZMQ C API DEALER, embedded mini JSON; ghost STA `Send` + promisc `RegisterProtocolHandler`) + `scripts/run_lockstep_fake.sh` | 10 s virtual / ~2.9 s wall: 10 000 windows, `now_mismatch=0`, `late=0`; uplink 84/84 (6 packets before assoc @1.509 s `MacTxDrop`), echo 67/84 (downlink loss rate matches Phase 1B, ~80%), RTT med 62 / p95 114 ms. Two runs: delivery trace, client log, ns-3 event log byte-for-byte identical |
+| 2.3 ✅ (2.2c in design) | Cooja `halowbridge.LockstepBridgePlugin` (`contiki-side/cooja-lockstep/`, JeroMQ, `scripts/build_cooja_lockstep.sh`) + `contiki-side/scenarios/mvp_lockstep.csc` | `?P/!P` handshake without tunslip6 ✓; 60 s with fake ns-3 echo: 17/17 SLIP→broker, 17/17 echo injected, `late=0`, Cooja injection skew 0 µs |
+| 2.4a ✅ | `scripts/run_lockstep.sh [sim_s] [run_dir]` (`NS3=real|fake`, `SEED`, `DELTA_US`, `LINK_US`) + `analysis/analyze_lockstep.py [--compare]` | 60 s virtual ≈ 22–23 s wall (≈2.7× faster than real time), no network namespace/sudo needed |
+| 2.4b ✅ | Acceptance (seed=1 ×2, seed=2) | uplink PDR 17/17, echo 14/17 (losses on halow_downlink), RTT med 106 / p95 212 ms; **clock drift 0.0 ms** (scheduled t_rx − actual = 0 µs across 31 injections, 60 000 windows on all 3 sides, end 60 000 000 µs); **two seed=1 runs: delivery trace, Cooja events, ns-3 events, virtual csv byte-for-byte identical**; seed=2 differs on all four |
+| 2.5 ✅ | Δ sweep Δ = L ∈ {0.5, 1, 2, 5} ms × seeds {1, 2, 3}, 60 s virtual (`analysis/sweep_delta.py`) | 12/12 runs OK, clock drift 0.0 ms and 0 late deliveries in every run; loop speed-up 2.1× / 3.8× / 6.7× / 12.7× real time; results in `analysis/results_delta_sweep.{csv,md}` |
+| 2.6 | pcap beacon serialization patch, larger topologies, event-driven skip-ahead (§7) | open |
 
-## 9. Doğrulanan Kaynak Noktaları ve Riskler
+## 9. Verified Source Locations and Risks
 
-Doğrulandı (dar okuma): SLIP prefix el sıkışması `tunslip6.c:239-262` (`?P` → `!P` + 8 bayt) ve
-`slip-bridge.c:74-87` (`!P` → `set_prefix_64`). Tarama bulguları:
-Cooja ana döngü `Simulation.java:200-281`, `EventQueue` peek yok; ns-3 `DefaultSimulatorImpl::Run` yeniden giriş.
+Verified (targeted reads): SLIP prefix handshake `tunslip6.c:239-262` (`?P` → `!P` + 8 bytes) and
+`slip-bridge.c:74-87` (`!P` → `set_prefix_64`). Source scan findings:
+Cooja main loop `Simulation.java:200-281`, no `EventQueue` peek; ns-3 `DefaultSimulatorImpl::Run` re-entrancy.
 
-| Risk | Azaltma |
+| Risk | Mitigation |
 |---|---|
-| Bloklu bariyer sırasında Cooja kapanış kancası recv'i uyandırmaz | recv zaman aşımı + `closePlugin()`'de soket kapatma |
-| BR seri hattına log metni ile SLIP çerçeveleri karışık gelir | tunslip6 ile aynı sınıflandırma; birim testi (kayıtlı bayt akışı) |
-| ns-3 `Ptr<Packet>`'i başka thread'den oluşturmak tehlikeli | tüm I/O ve enjeksiyon ana thread'de (Stop/Run döngüsü bunu garanti eder) |
-| Ghost STA ND'ye cevap veremez | AP'de PERMANENT ND kaydı (Faz 1B'den), Cooja yönünde apMac sabit |
-| 60 000 tur/60 s ZMQ ek yükü | önce ölç; gerekirse Δ büyüt (L ile birlikte) veya §7 atlama |
-| Cooja Java 25 toolchain / `-Werror` | eklenti ayrı derlenir, Cooja build'ine dokunulmaz |
-| libzmq derleme sudo'suz | CMake ile `third_party/libzmq`; olmazsa TCP+JSON yedeği (§6) |
+| Cooja shutdown hook does not wake recv during a blocked barrier | recv timeout + closing the socket in `closePlugin()` |
+| Log text and SLIP frames arrive interleaved on the BR serial line | same classification as tunslip6; unit test (recorded byte stream) |
+| Creating ns-3 `Ptr<Packet>` from another thread is unsafe | all I/O and injection on the main thread (guaranteed by the Stop/Run loop) |
+| Ghost STA cannot respond to ND | PERMANENT ND entry on AP (from Phase 1B), fixed apMac toward Cooja |
+| 60 000 rounds/60 s ZMQ overhead | measure first; increase Δ (together with L) or apply §7 skipping if needed |
+| Cooja Java 25 toolchain / `-Werror` | plugin compiled separately, Cooja build untouched |
+| Building libzmq without sudo | `third_party/libzmq` with CMake; otherwise TCP+JSON fallback (§6) |
 
-### Faz 2.2b bulguları
+### Phase 2.2b findings
 
-- **Checksum:** senaryo `ChecksumEnabled=true`; IPv6'da UDP checksum zorunlu olduğundan sahte istemci artık geçerli
-  checksum üretir (scapy ile çapraz doğrulandı). Gerçek Cooja paketleri zaten geçerli checksum taşır.
-- **Association öncesi trafik:** `StaWifiMac::Enqueue` association yoksa paketi `NotifyTxDrop` ile düşürür
-  (`sta_tx_drop` sayacı). Gerçek Cooja'da RPL/TSCH oturma süresi (> 1.5 s) bunu doğal olarak örter.
-- **Yarı açık pencere:** tam `until` anında yakalanan paket (Stop olayından önce planlanmış aynı-zaman olayı)
-  bir sonraki READY'de `t_tx=until` ile gönderilir; broker `t_tx ∈ [T, until)` kuralı korunur.
-- **pcap determinizmi:** olay/teslim izleri bayt-bayt aynı, fakat pcap'te yalnız **S1G beacon** çerçevelerinin
-  (frame control `0x1c`) birkaç baytı koşudan koşuya değişiyor (işaretçi benzeri değerler) → fork'un beacon
-  serileştirmesinde başlatılmamış alan. IPv6 veri çerçeveleri ve zaman damgaları aynı. Davranışı etkilemez;
-  Faz 2.4 determinizm ölçütü pcap yerine olay/teslim izleri üzerinden yapılır (veya beacon yaması ayrı iş).
+- **Checksum:** scenario uses `ChecksumEnabled=true`; since UDP checksum is mandatory in IPv6, the fake client now generates
+  valid checksums (cross-checked with scapy). Real Cooja packets already carry valid checksums.
+- **Pre-association traffic:** `StaWifiMac::Enqueue` drops packets via `NotifyTxDrop` when not yet associated
+  (`sta_tx_drop` counter). In real Cooja, RPL/TSCH convergence time (> 1.5 s) naturally masks this.
+- **Half-open window:** a packet captured at exact `until` (same-timestamp event scheduled before the Stop event)
+  is sent in the next READY with `t_tx=until`; the broker's `t_tx ∈ [T, until)` rule is preserved.
+- **pcap determinism:** event/delivery traces are byte-for-byte identical, but in pcap only a few bytes of **S1G beacon** frames
+  (frame control `0x1c`) vary from run to run (pointer-like values) → uninitialized field in the fork's beacon
+  serialization. IPv6 data frames and timestamps are identical. Behavior is unaffected;
+  the Phase 2.4 determinism check uses event/delivery traces instead of pcap (or a beacon patch as separate work).
 
-### Faz 2.3–2.4 bulguları
+### Phase 2.3–2.4 findings
 
-- **Eklenti yükleme:** Cooja `--config=<koşu>/cooja.user.properties` (`DEFAULT_PROJECTDIRS=contiki-side/cooja-lockstep`)
-  → proje `cooja.config` (`PLUGINS`, `JARFILES` = `lib/lockstep.jar` + JeroMQ + jnacl). `cooja.jar` Java 25 (class 69)
-  olduğundan eklenti Gradle'ın Cooja için indirdiği JDK 25 ile derlenir; Cooja build'ine dokunulmaz.
-- **Taşıma:** JeroMQ `ipc://` libzmq ile birlikte çalışmadığından gerçek koşular `tcp://127.0.0.1:<PORT>` kullanır.
-- **Seri yazma:** `ContikiRS232.writeArray` baytları `invokeSimulationThread` ile aynı sanal anda planlar; komut kuyruğu
-  ana döngüde her olaydan önce işlendiğinden enjeksiyon deterministiktir ve bariyerin bloklamasıyla çakışmaz.
-- **Ağ katılımı:** TSCH/RPL katılımı ~20 s sürüyor (uygulamalar ilk gönderimi ~20.6 s'de yapar); 10 s'lik izole test
-  yalnızca el sıkışma/pencere mekaniğini doğrular, paket akışı 60 s koşuda görülür.
-- **Segmentler (seed=1):** TSCH uplink med 22 ms; köprü+HaLow uplink sabit 4.24 ms (L=1 ms + boş kanalda RAW slot
-  içi iletim); HaLow downlink+köprü 10–110 ms (AP uyuyan STA için bir sonraki beacon/TIM'e kadar tamponlar);
-  TSCH downlink med 28 ms. Downlink kaybı Faz 1B ile aynı karakterde (fork RAW/TIM davranışı).
+- **Plugin loading:** Cooja `--config=<run>/cooja.user.properties` (`DEFAULT_PROJECTDIRS=contiki-side/cooja-lockstep`)
+  → project `cooja.config` (`PLUGINS`, `JARFILES` = `lib/lockstep.jar` + JeroMQ + jnacl). Because `cooja.jar` targets Java 25 (class 69),
+  the plugin is compiled with the JDK 25 that Gradle downloaded for Cooja; the Cooja build is untouched.
+- **Transport:** because JeroMQ `ipc://` does not interoperate with libzmq, real runs use `tcp://127.0.0.1:<PORT>`.
+- **Serial writes:** `ContikiRS232.writeArray` schedules bytes at the same virtual timestamp via `invokeSimulationThread`; since the command queue
+  is drained before every event in the main loop, injection is deterministic and does not conflict with barrier blocking.
+- **Network join:** TSCH/RPL join takes ~20 s (applications make their first transmission at ~20.6 s); an isolated 10 s test
+  only verifies handshake/window mechanics, while packet flow is observed in a 60 s run.
+- **Segments (seed=1):** TSCH uplink med 22 ms; bridge+HaLow uplink fixed 4.24 ms (L=1 ms + intra-RAW-slot
+  transmission on an idle channel); HaLow downlink+bridge 10–110 ms (AP buffers for the sleeping STA until the next beacon/TIM);
+  TSCH downlink med 28 ms. Downlink loss exhibits the same character as Phase 1B (fork RAW/TIM behavior).
+
+### Phase 2.5 findings (Δ sweep)
+
+| Δ = L (ms) | Windows | Speed-up total / loop (×) | Uplink PDR | Echo PDR | RTT median / p95 (ms) | Drift (ms) |
+|---|---|---|---|---|---|---|
+| 0.5 | 120000 | 1.69 / 2.13 | 57/57 | 53/57 | 114.4 / 239.4 | 0.0 |
+| 1 | 60000 | 2.61 / 3.80 | 57/57 | 53/57 | 114.4 / 246.7 | 0.0 |
+| 2 | 30000 | 3.75 / 6.73 | 57/57 | 54/57 | 121.4 / 346.7 | 0.0 |
+| 5 | 12000 | 4.97 / 12.68 | 57/57 | 55/57 | 130.4 / 266.7 | 0.0 |
+
+- **Cost:** wall time of the lockstep loop is dominated by the per-window round trip: 0.23 ms per window at Δ = 0.5 ms,
+  0.26 ms at 1 ms, 0.30 ms at 2 ms and 0.39–0.40 ms at 5 ms (more simulated work per window). The fixed start-up cost
+  (Gradle/JVM, firmware check, ns-3 set-up) is 6.7–8.3 s per run and dominates the total speed-up at large Δ.
+- **Exactness:** with Δ = L there are never late deliveries, and every injection happens at exactly its scheduled `t_rx`
+  for all Δ; the clock drift is 0.0 ms in all 12 runs.
+- **Model sensitivity:** L = 0.5 ms and L = 1 ms produce different traces, yet 51 of the 53 RTT samples are identical
+  (the other two, one in seed 1 and one in seed 2, are exactly 30 ms longer at L = 1 ms). Tracing one packet shows why
+  most are unchanged: the 0.5 ms earlier uplink arrival is absorbed by the AP waiting for the sleeping STA's next
+  beacon/TIM, and the remaining 0.5 ms by the TSCH slot grid, so the echo reaches the node at the same virtual instant;
+  occasionally the shift crosses such a boundary and the packet waits for the next opportunity.
+  From L = 2 ms the extra delay starts to cross slot/beacon boundaries and the RTT median rises (121 → 130 ms at 5 ms).
+  The echo PDR differences between Δ values come from the same downlink timing effect (1–4 HaLow downlink losses per
+  57 packets) and are within seed-to-seed variation at this sample size.
+- **Reproducibility check:** the Δ = 1 ms, seed = 1 run of the sweep (after the English translation of all sources) is
+  byte-identical in trace, Cooja events, ns-3 events and virtual CSV to the Phase 2.4 acceptance run, so the
+  translation changed no behavior.

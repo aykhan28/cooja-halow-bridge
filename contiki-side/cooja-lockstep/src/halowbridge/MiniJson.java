@@ -6,9 +6,9 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Broker protokol v2 mesajları için minimal JSON (Cooja sınıf yolunda JSON kütüphanesi yok).
- * Değerler: Map (nesne), List (dizi), String, Long (tamsayı), Boolean, null. Kesirli sayı desteklenmez
- * (protokolde yok) ve hata verir.
+ * Minimal JSON codec for broker protocol v2 messages (no JSON library on the Cooja classpath).
+ * Values: Map (object), List (array), String, Long (integer), Boolean, null. Floating-point numbers
+ * are not supported (unused by the protocol) and throw an error.
  */
 public final class MiniJson {
   private final String s;
@@ -22,7 +22,7 @@ public final class MiniJson {
     var p = new MiniJson(s);
     Object v = p.value();
     p.ws();
-    if (p.i != s.length()) throw p.err("fazladan veri");
+    if (p.i != s.length()) throw p.err("trailing data");
     return v;
   }
 
@@ -36,12 +36,12 @@ public final class MiniJson {
 
   private char peek() {
     ws();
-    if (i >= s.length()) throw err("beklenmeyen son");
+    if (i >= s.length()) throw err("unexpected end");
     return s.charAt(i);
   }
 
   private void expect(char c) {
-    if (peek() != c) throw err("'" + c + "' bekleniyordu");
+    if (peek() != c) throw err("expected '" + c + "'");
     i++;
   }
 
@@ -78,7 +78,7 @@ public final class MiniJson {
     int b = i;
     if (s.charAt(i) == '-') i++;
     while (i < s.length() && Character.isDigit(s.charAt(i))) i++;
-    if (b == i || (i < s.length() && ".eE".indexOf(s.charAt(i)) >= 0)) throw err("tamsayı bekleniyordu");
+    if (b == i || (i < s.length() && ".eE".indexOf(s.charAt(i)) >= 0)) throw err("expected integer");
     return Long.parseLong(s.substring(b, i));
   }
 
@@ -86,7 +86,7 @@ public final class MiniJson {
     expect('"');
     var sb = new StringBuilder();
     while (true) {
-      if (i >= s.length()) throw err("kapanmamış dize");
+      if (i >= s.length()) throw err("unterminated string");
       char c = s.charAt(i++);
       if (c == '"') return sb.toString();
       if (c != '\\') { sb.append(c); continue; }
@@ -121,17 +121,17 @@ public final class MiniJson {
   @SuppressWarnings("unchecked")
   public static Map<String, Object> obj(Object o, String key) {
     Object v = o instanceof Map<?, ?> m ? m.get(key) : null;
-    if (!(v instanceof Map)) throw new IllegalArgumentException("protokol: '" + key + "' nesne değil");
+    if (!(v instanceof Map)) throw new IllegalArgumentException("protocol: '" + key + "' is not an object");
     return (Map<String, Object>) v;
   }
 
   public static String str(Map<String, Object> o, String key) {
-    if (!(o.get(key) instanceof String v)) throw new IllegalArgumentException("protokol: '" + key + "' dize değil");
+    if (!(o.get(key) instanceof String v)) throw new IllegalArgumentException("protocol: '" + key + "' is not a string");
     return v;
   }
 
   public static long num(Map<String, Object> o, String key) {
-    if (!(o.get(key) instanceof Long v)) throw new IllegalArgumentException("protokol: '" + key + "' tamsayı değil");
+    if (!(o.get(key) instanceof Long v)) throw new IllegalArgumentException("protocol: '" + key + "' is not an integer");
     return v;
   }
 
@@ -148,7 +148,7 @@ public final class MiniJson {
   }
 
   public static byte[] unhex(String h) {
-    if (h.length() % 2 != 0) throw new IllegalArgumentException("data_hex tek uzunluklu");
+    if (h.length() % 2 != 0) throw new IllegalArgumentException("data_hex has odd length");
     byte[] o = new byte[h.length() / 2];
     for (int k = 0; k < o.length; k++) o[k] = (byte) Integer.parseInt(h.substring(2 * k, 2 * k + 2), 16);
     return o;

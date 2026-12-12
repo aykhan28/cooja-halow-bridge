@@ -1,7 +1,11 @@
 # analysis
 
-Doğrulama betikleri (Faz 1+):
-- `clock_drift.py` — Cooja sanal saati, ns-3 sim saati, host monoton saati arasındaki ofset ve eğim
-- `latency.py` — paket id eşlemesiyle uçtan uca gecikme (min/ort/p95/maks)
-- `pdr.py` — akış başına PDR / kayıp
+| Script | Purpose |
+|---|---|
+| `analyze_mvp.py` | Phase 1B (real time): PDR, RTT, segment delays, loss classification and Cooja/ns-3 wall-clock drift from `logs/run-*/` (Cooja testlog, ns-3 log, tshark pcaps). |
+| `analyze_lockstep.py` | Phase 2 (lockstep): PDR, RTT, per-segment latency, loss classification, measured clock offset (scheduled `t_rx` vs. actual injection time, window and end-time equality across broker/Cooja/ns-3) and determinism digests; `--compare <run_dir>` checks two runs byte for byte. |
+| `sweep_delta.py` | Phase 2.5: runs `scripts/run_lockstep.sh` over Delta = L and seeds, writes `results_delta_sweep.csv` and `results_delta_sweep.md`. |
+| `results_delta_sweep.{csv,md}` | Committed results of the Delta sweep. |
 
+Raw run outputs stay under `logs/` (not committed). The analysis scripts read them directly and print short JSON,
+so long logs never need to be inspected by hand.

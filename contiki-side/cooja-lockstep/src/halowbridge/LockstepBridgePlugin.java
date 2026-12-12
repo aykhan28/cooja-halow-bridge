@@ -28,14 +28,15 @@ import org.zeromq.ZContext;
 import org.zeromq.ZMQ;
 
 /**
- * Faz 2.3 — Cooja lockstep istemcisi (docs/lockstep_design.md §5).
+ * Phase 2.3 — Cooja lockstep client (docs/lockstep_design.md §5).
  *
- * <p>Border router'ın seri hattını tunslip6 yerine doğrudan sürer: '?P' isteğine '!P' + önek yanıtı verir,
- * BR'nin SLIP ile gönderdiği IPv6 paketlerini READY ile broker'a iletir, broker'dan ADVANCE içinde gelen
- * paketleri t_rx anında SLIP olarak BR'ye yazar. Bariyer olayı her pencere sonunda (tam until anında)
- * simülasyon thread'ini bloklayıp bir sonraki ADVANCE'i bekler → Cooja sanal saati broker ile kilitli ilerler.
+ * <p>Drives the border router serial line directly instead of tunslip6: replies to '?P' requests
+ * with '!P' + prefix, forwards IPv6 packets sent by the BR over SLIP to the broker via READY, and
+ * writes packets arriving from the broker in ADVANCE to the BR over SLIP at t_rx. The barrier event
+ * blocks the simulation thread at the end of each window (at exact time until) waiting for the next
+ * ADVANCE → Cooja virtual clock advances in lockstep with the broker.
  *
- * <p>.csc yapılandırması (plugin_config): broker, name, prefix, br_mote_id, events_log, recv_timeout_ms.
+ * <p>.csc configuration (plugin_config): broker, name, prefix, br_mote_id, events_log, recv_timeout_ms.
  */
 @ClassDescription("HaLow lockstep bridge")
 @PluginType(PluginType.PType.SIM_CONTROL_PLUGIN)
@@ -97,7 +98,7 @@ public class LockstepBridgePlugin implements Plugin {
         case "br_mote_id" -> brMoteId = Integer.parseInt(v);
         case "events_log" -> eventsLog = v;
         case "recv_timeout_ms" -> recvTimeoutMs = Integer.parseInt(v);
-        default -> logger.warn("Bilinmeyen yapılandırma: {}", e.getName());
+        default -> logger.warn("Unknown configuration key: {}", e.getName());
       }
     }
     return true;
@@ -120,11 +121,11 @@ public class LockstepBridgePlugin implements Plugin {
     try {
       prefixBytes = InetAddress.getByName(prefix.split("/")[0]).getAddress();
     } catch (IOException e) {
-      throw new IllegalArgumentException("geçersiz önek: " + prefix, e);
+      throw new IllegalArgumentException("invalid prefix: " + prefix, e);
     }
     Mote br = sim.getMoteWithID(brMoteId);
     if (br == null || !(br.getInterfaces().getLog() instanceof SerialPort sp)) {
-      throw new IllegalStateException("BR mote " + brMoteId + " yok veya seri portu yok");
+      throw new IllegalStateException("BR mote " + brMoteId + " not found or has no serial port");
     }
     brSerial = sp;
     slip = new Slip(this::onFrame);
@@ -134,7 +135,7 @@ public class LockstepBridgePlugin implements Plugin {
       try {
         events = Files.newBufferedWriter(Path.of(eventsLog), StandardCharsets.UTF_8);
       } catch (IOException e) {
-        throw new IllegalStateException("events_log açılamadı: " + eventsLog, e);
+        throw new IllegalStateException("failed to open events_log: " + eventsLog, e);
       }
       logListener = ev -> line("COOJA t_us=" + ev.getTime() + " id=" + ev.getMote().getID() + " " + ev.getMessage());
       sim.getEventCentral().addLogOutputListener(logListener);
@@ -146,7 +147,7 @@ public class LockstepBridgePlugin implements Plugin {
     sock.setReceiveTimeOut(recvTimeoutMs);
     sock.connect(broker);
     logger.info("Lockstep: broker={} name={} prefix={} br={}", broker, name, prefix, brMoteId);
-    // İlk bariyer t=0'da (simülasyon thread'inde planlanmalı): HELLO + ilk ADVANCE
+    // First barrier at t=0 (must be scheduled on the simulation thread): HELLO + first ADVANCE
     sim.invokeSimulationThread(() -> sim.scheduleEvent(barrier, sim.getSimulationTime()));
   }
 
@@ -164,7 +165,7 @@ public class LockstepBridgePlugin implements Plugin {
     long now = sim.getSimulationTime();
     switch (Slip.classify(f)) {
       case PREFIX_REQUEST -> {
-        // tunslip6'nın görevi; host tarafında anında yanıtlanır (bağlantı gecikmesi L yalnız IPv6 paketlerine)
+        // Role of tunslip6; answered immediately on the host side (link delay L applies only to IPv6 packets)
         brSerial.writeArray(Slip.prefixReply(prefixBytes));
         prefixReplies++;
         line("BRIDGE t_us=" + now + " PREFIX_REPLY prefix=" + prefix);
@@ -194,7 +195,7 @@ public class LockstepBridgePlugin implements Plugin {
     }
   }
 
-  // ------------------------------------------------------------------ bariyer
+  // ------------------------------------------------------------------ barrier
   private void onBarrier(long t) {
     try {
       if (!helloSent) {
@@ -202,7 +203,7 @@ public class LockstepBridgePlugin implements Plugin {
                 + "],\"proto\":2},\"type\":\"HELLO\"}");
         helloSent = true;
       } else {
-        // [T, t) içinde üretilenler; tam t anında (bariyerden önce) üretilenler sonraki pencereye kalır
+        // Produced within [T, t); packets produced at exact time t (before the barrier) are deferred to the next window
         var sb = new StringBuilder();
         var keep = new ArrayList<Pending>();
         for (var p : outbox) {
@@ -222,9 +223,9 @@ public class LockstepBridgePlugin implements Plugin {
         windows++;
       }
 
-      byte[] raw = sock.recv(); // simülasyon thread'i burada bloklanır (bariyer)
+      byte[] raw = sock.recv(); // simulation thread blocks here (barrier)
       if (raw == null) {
-        fail(t, "broker " + recvTimeoutMs + " ms yanıt vermedi");
+        fail(t, "broker did not respond within " + recvTimeoutMs + " ms");
         return;
       }
       Object msg = MiniJson.parse(new String(raw, StandardCharsets.UTF_8));
@@ -240,7 +241,7 @@ public class LockstepBridgePlugin implements Plugin {
         return;
       }
       if (!type.equals("ADVANCE")) {
-        fail(t, "beklenmeyen mesaj: " + type);
+        fail(t, "unexpected message: " + type);
         return;
       }
       long until = MiniJson.num(body, "until_us");
@@ -253,14 +254,14 @@ public class LockstepBridgePlugin implements Plugin {
         var pk = (Map<String, Object>) o;
         long trx = MiniJson.num(pk, "t_rx_us");
         if (trx < t || trx >= until) {
-          fail(t, "teslim t_rx=" + trx + " pencere [" + t + "," + until + ") dışında");
+          fail(t, "delivery t_rx=" + trx + " outside window [" + t + "," + until + ")");
           return;
         }
         sim.scheduleEvent(new InjectEvent(MiniJson.unhex(MiniJson.str(pk, "data_hex"))), trx);
       }
       sim.scheduleEvent(barrier, until);
     } catch (RuntimeException e) {
-      fail(t, "protokol hatası: " + e.getMessage());
+      fail(t, "protocol error: " + e.getMessage());
     }
   }
 
@@ -270,16 +271,16 @@ public class LockstepBridgePlugin implements Plugin {
     try {
       send("{\"body\":{\"reason\":" + MiniJson.quote("cooja: " + why) + "},\"type\":\"BYE\"}");
     } catch (RuntimeException ignored) {
-      // kapanışta en iyi çaba
+      // best effort during shutdown
     }
     closeEvents();
     sim.stopSimulation(1);
   }
 
-  // ------------------------------------------------------------------ yardımcılar
+  // ------------------------------------------------------------------ helpers
   private void send(String s) {
     if (!sock.send(s.getBytes(StandardCharsets.UTF_8))) {
-      throw new IllegalStateException("zmq send başarısız");
+      throw new IllegalStateException("zmq send failed");
     }
   }
 
@@ -289,7 +290,7 @@ public class LockstepBridgePlugin implements Plugin {
       events.write(s);
       events.write('\n');
     } catch (IOException e) {
-      logger.error("events_log yazılamadı", e);
+      logger.error("failed to write events_log", e);
     }
   }
 
@@ -298,12 +299,12 @@ public class LockstepBridgePlugin implements Plugin {
     try {
       events.close();
     } catch (IOException ignored) {
-      // yoksay
+      // ignore
     }
     events = null;
   }
 
-  /** IPv6 + (varsa) UDP + Contiki telemetrisi (magic node len seq ...) kısa özeti. */
+  /** Short summary of IPv6 + (if present) UDP + Contiki telemetry (magic node len seq ...). */
   static String describe(byte[] f) {
     var sb = new StringBuilder("len=").append(f.length);
     try {

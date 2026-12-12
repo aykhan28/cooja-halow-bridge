@@ -1,18 +1,18 @@
 /*
- * cooja-halow-bridge — TSCH + RPL UDP telemetri göndericisi.
+ * cooja-halow-bridge — TSCH + RPL UDP telemetry sender.
  *
- * Ağa (TSCH + RPL) katıldıktan sonra her SEND_INTERVAL'de APP_DEST_ADDR:APP_DEST_PORT'a
- * 24 baytlık zaman damgalı telemetri gönderir ve echo yanıtını RTT ile loglar.
+ * After joining the network (TSCH + RPL), sends 24-byte timestamped telemetry
+ * to APP_DEST_ADDR:APP_DEST_PORT every SEND_INTERVAL and logs the echo reply with RTT.
  *
- * Yük biçimi (24 bayt, big-endian):
+ * Payload format (24 bytes, big-endian):
  *   0  magic   u32  0x484C5731 ("HLW1")
  *   4  node    u16  node_id
  *   6  len     u16  24
  *   8  seq     u32
- *   12 tx_us   u64  gönderim anı, düğüm saati (clock_time -> us)
- *   20 asn     u32  TSCH ASN (ls4b), saat kayması analizi için
+ *   12 tx_us   u64  transmission time, node clock (clock_time -> us)
+ *   20 asn     u32  TSCH ASN (ls4b), for clock drift analysis
  *
- * Log satırları:
+ * Log lines:
  *   APP TX seq=<n> dst=<addr> t_ms=<ms> asn=<asn>
  *   APP RX echo seq=<n> from=<addr> rtt_ms=<ms>
  */

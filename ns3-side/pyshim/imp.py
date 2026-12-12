@@ -1,4 +1,4 @@
-"""Python 3.12+ için minimal `imp` shim'i (waf 1.8.19 yalnızca imp.new_module kullanır)."""
+"""Minimal `imp` shim for Python 3.12+ (waf 1.8.19 only uses imp.new_module)."""
 import types
 
 

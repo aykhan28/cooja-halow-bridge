@@ -1,6 +1,6 @@
-"""Eski waf (1.8.19) için Python 3.11+ uyumluluk yamaları. Yalnızca scripts/waf.sh PYTHONPATH'inde yüklenir.
+"""Python 3.11+ compatibility patches for legacy waf (1.8.19). Loaded only via scripts/waf.sh PYTHONPATH.
 
-- open(..., 'rU'): 'U' modu Python 3.11'de kaldırıldı; anlamı zaten varsayılan olduğundan atılır.
+- open(..., 'rU'): 'U' mode was removed in Python 3.11; dropped since its behavior is already the default.
 """
 import builtins
 import io

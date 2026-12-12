@@ -1,7 +1,7 @@
 /*
- * cooja-halow-bridge — TSCH + RPL sınır yönlendirici (SLIP -> tunslip6).
- * os/services/rpl-border-router modülü SLIP köprüsünü, prefix isteğini ('?P') ve
- * RPL root/TSCH koordinatör başlatmayı yapar; burada yalnızca süreç ve log var.
+ * cooja-halow-bridge — TSCH + RPL border router (SLIP -> tunslip6).
+ * The os/services/rpl-border-router module handles the SLIP bridge, prefix request ('?P'), and
+ * RPL root/TSCH coordinator startup; this file only defines the process and log message.
  */
 #include "contiki.h"
 #include "sys/log.h"

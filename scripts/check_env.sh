@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Faz 0 ortam kontrolü. Çıktı: logs/phase0-envcheck.log ; yalnızca eksikler ekrana basılır.
+# Phase 0 environment check. Output: logs/phase0-envcheck.log; only missing items are printed to stdout.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; LOG="$ROOT/logs/phase0-envcheck.log"; mkdir -p "$ROOT/logs"
 chk(){ n="$1"; shift; out=$("$@" 2>&1); rc=$?; first=$(echo "$out" | head -1)

@@ -1,10 +1,10 @@
-"""Sahte lockstep istemcisi (Faz 2.2a): broker'ı gerçek simülatörler olmadan uçtan uca sınamak için.
+"""Fake lockstep client (Phase 2.2a): for end-to-end broker testing without real simulators.
 
-Ayrık olaylı mini simülatör: kendi olay kuyruğu, yarı açık pencere [T, until) işleme, IPv6/UDP paket üretimi.
-İki davranış:
-  source  her `period_us`'de (seed'li jitter ile) `peer`'e seq numaralı UDP gönderir; echo'ları kaydeder
-          (Cooja tarafının TSCH göndericilerini taklit eder)
-  echo    gelen her paketi `proc_us` sonra src/dst değiştirerek geri yollar (ns-3 AP echo'sunu taklit eder)
+Mini discrete-event simulator: its own event queue, half-open window [T, until) processing, IPv6/UDP packet generation.
+Two roles:
+  source  sends sequenced UDP packets to `peer` every `period_us` (with seeded jitter); logs echoes
+          (mimics Cooja-side TSCH senders)
+  echo    reflects each incoming packet after `proc_us` by swapping src/dst (mimics ns-3 AP echo)
 
     python3 -m bridge.fake_client --name cooja --role source --prefix fd00::/64 --addr fd00::202:2:2:2 \
         --peer fd01::1 --connect tcp://127.0.0.1:5555
@@ -30,7 +30,7 @@ else:
 UDP_SPORT, UDP_DPORT = 8765, 9000
 
 
-# Contiki tsch-udp-sender telemetri biçimi (big-endian, 24 bayt): magic node len seq tx_us asn
+# Contiki tsch-udp-sender telemetry format (big-endian, 24 bytes): magic node len seq tx_us asn
 TELEMETRY = struct.Struct("!4sHHIQI")
 
 
@@ -44,7 +44,7 @@ def _csum16(data: bytes) -> int:
 
 
 def build_udp6(src: str, dst: str, sport: int, dport: int, payload: bytes) -> bytes:
-    """IPv6 + UDP, geçerli UDP checksum ile (IPv6'da zorunlu; ns-3 ChecksumEnabled=true ile doğrular)."""
+    """IPv6 + UDP with valid UDP checksum (mandatory in IPv6; verified by ns-3 with ChecksumEnabled=true)."""
     s6, d6 = ipaddress.IPv6Address(src).packed, ipaddress.IPv6Address(dst).packed
     ulen = 8 + len(payload)
     pseudo = s6 + d6 + struct.pack("!I3xB", ulen, 17)
@@ -82,7 +82,7 @@ class FakeSim:
     node: int = 2
     t_us: int = 0
     events: list = field(default_factory=list)   # heap: (t, seq, kind, data)
-    log: list = field(default_factory=list)      # deterministik olay günlüğü
+    log: list = field(default_factory=list)      # deterministic event log
     _seq: int = 0
     _tx_seq: int = 0
 
@@ -98,13 +98,13 @@ class FakeSim:
         self._seq += 1
         heapq.heappush(self.events, (t, self._seq, kind, data))
 
-    # ---- lockstep adımı ----
+    # ---- lockstep step ----
     def step(self, until_us: int, deliveries: list[dict]) -> list[tuple[int, bytes]]:
-        """[t_us, until_us) penceresini işle; bu pencerede gönderilen (t_tx, paket) listesini döndür."""
+        """Process window [t_us, until_us); return list of (t_tx, packet) sent in this window."""
         for d in deliveries:
             t_rx = int(d["t_rx_us"])
             if not (self.t_us <= t_rx < until_us):
-                raise ProtocolError(f"{self.name}: teslim t_rx={t_rx} pencere [{self.t_us},{until_us}) dışında")
+                raise ProtocolError(f"{self.name}: delivery t_rx={t_rx} outside window [{self.t_us},{until_us})")
             self._schedule(t_rx, "rx", bytes.fromhex(d["data_hex"]))
         out: list[tuple[int, bytes]] = []
         while self.events and self.events[0][0] < until_us:
@@ -130,7 +130,7 @@ class FakeSim:
         self.t_us = until_us
         return out
 
-    # ---- ZMQ döngüsü ----
+    # ---- ZMQ loop ----
     def run(self, connect: str, recv_timeout_ms: int = 10000) -> str:
         import zmq
 
@@ -145,7 +145,7 @@ class FakeSim:
                 if m.type == BYE:
                     return m.body.get("reason", "")
                 if m.type != ADVANCE:
-                    raise ProtocolError(f"{self.name}: beklenmeyen {m.type}")
+                    raise ProtocolError(f"{self.name}: unexpected {m.type}")
                 until = int(m.body["until_us"])
                 pkts = self.step(until, m.body.get("pkts", []))
                 s.send(ready(self.name, until, pkts).encode())
@@ -164,8 +164,8 @@ def main(argv=None) -> int:
     ap.add_argument("--jitter-us", type=int, default=0)
     ap.add_argument("--proc-us", type=int, default=100)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--start-us", type=int, default=1000, help="ilk gönderim zamanı")
-    ap.add_argument("--log", type=Path, help="deterministik olay günlüğü (JSONL)")
+    ap.add_argument("--start-us", type=int, default=1000, help="first transmission time")
+    ap.add_argument("--log", type=Path, help="deterministic event log (JSONL)")
     ap.add_argument("--connect", default="tcp://127.0.0.1:5555")
     ap.add_argument("--recv-timeout-ms", type=int, default=10000)
     a = ap.parse_args(argv)

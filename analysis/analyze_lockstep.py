@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Faz 2.4 lockstep koşu analizi (scripts/run_lockstep.sh çıktısı).
+"""Phase 2.4 lockstep run analysis (output of scripts/run_lockstep.sh).
 
     analysis/analyze_lockstep.py <run_dir> [--compare <run_dir2>] [--pretty]
 
-Girdiler (hepsi sanal zaman damgalı; duvar saati yalnız lockstep.csv'de):
+Inputs (all virtual-timestamped; wall clock appears only in lockstep.csv):
   cooja_events.log      COOJA t_us=.. id=.. <mote log>  /  BRIDGE t_us=.. TX|INJECT|PREFIX_REPLY|SUMMARY ..
   ns3.log               NS3 t=<s> INJECT|CAPTURE|ECHO_RX|ECHO_TX|STA_ASSOC|SUMMARY ..
-  lockstep_trace.jsonl  broker teslim izi {to, t_tx_us, t_rx_us, src, dst, data_hex, ...}
-  lockstep.csv          pencere başı: t_us, until_us, wall_ns, n_deliver_total
-  broker.log            son satır: broker sonuç JSON'u
+  lockstep_trace.jsonl  broker delivery trace {to, t_tx_us, t_rx_us, src, dst, data_hex, ...}
+  lockstep.csv          per-window: t_us, until_us, wall_ns, n_deliver_total
+  broker.log            last line: broker result JSON
 
-Çıktı: tek JSON — PDR (uplink/echo), uçtan uca RTT dağılımı, segment gecikmeleri, kayıp sınıflandırması,
-saat kayması (planlanan t_rx ile gerçekleşen enjeksiyon anı farkı; pencere sınırı eşitliği), determinizm özetleri.
+Output: single JSON — PDR (uplink/echo), end-to-end RTT distribution, segment delays, loss classification,
+clock drift (difference between scheduled t_rx and actual injection time; window boundary equality), determinism digests.
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ RE_COOJA = re.compile(r"^COOJA t_us=(\d+) id=(\d+) (.*)$")
 RE_BRIDGE = re.compile(r"^BRIDGE t_us=(\d+) (\w+)(.*)$")
 RE_NS3 = re.compile(r"^NS3 t=(\d+)\.(\d{6}) (\w+)(.*)$")
 RE_KV = re.compile(r"(\w+)=(\"[^\"]*\"|\S+)")
-TAIL_US = 3_000_000  # koşu sonuna bu kadar yakın gönderimler "tamamlanamadı" sayılır, kayıp değil
+TAIL_US = 3_000_000  # transmissions this close to run end count as "incomplete", not lost
 
 
 def kv(s: str) -> dict[str, str]:
@@ -69,7 +69,7 @@ def sha(path: Path, drop=None) -> str | None:
 
 
 def digests(run: Path) -> dict[str, str | None]:
-    """Determinizm karşılaştırması için özetler; koşuya özgü yol/duvar saati içeren alanlar dışlanır."""
+    """Digests for determinism comparison; fields containing run-specific paths or wall clock are excluded."""
     csv = run / "lockstep.csv"
     csv_virtual = None
     if csv.exists():
@@ -91,7 +91,7 @@ def analyze(run: Path) -> dict:
     # ---- Cooja
     app_tx, app_rx, app_rtt_ms = {}, {}, {}
     br_tx, br_inj = {}, {}
-    inj_by_key_cooja = defaultdict(list)  # (t_us, src, dst) -> gerçek enjeksiyon
+    inj_by_key_cooja = defaultdict(list)  # (t_us, src, dst) -> actual injection
     bridge_summary = {}
     for line in (run / "cooja_events.log").read_text().splitlines():
         if m := RE_COOJA.match(line):
@@ -137,13 +137,13 @@ def analyze(run: Path) -> dict:
         elif ev == "SUMMARY":
             ns3_summary = {"t_us": t, **d}
 
-    # ---- broker izi: planlanan t_rx'ler
+    # ---- broker trace: scheduled t_rx values
     trace = [json.loads(l) for l in (run / "lockstep_trace.jsonl").read_text().splitlines() if l.strip()]
     to_ns3 = sorted(d["t_rx_us"] for d in trace if d["to"] == "ns3")
     to_cooja = [d for d in trace if d["to"] == "cooja"]
     link_ok = all(d["t_rx_us"] - d["t_tx_us"] == link_us for d in trace)
 
-    # saat kayması: hedefte gerçekleşen enjeksiyon anı − broker'ın planladığı t_rx
+    # clock drift: actual injection time at destination - broker's scheduled t_rx
     off_ns3 = [a - b for a, b in zip(sorted(ns_inject_t), to_ns3)] if len(ns_inject_t) == len(to_ns3) else None
     off_cooja = []
     pool = {k: sorted(v) for k, v in inj_by_key_cooja.items()}
@@ -178,7 +178,7 @@ def analyze(run: Path) -> dict:
                          and len({v for v in clock["windows"].values()}) == 1
                          else None)
 
-    # ---- PDR / kayıp sınıflandırma
+    # ---- PDR / loss classification
     loss = defaultdict(list)
     complete = []
     for key, t0 in sorted(app_tx.items()):
@@ -242,7 +242,7 @@ def analyze(run: Path) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("run_dir", type=Path)
-    ap.add_argument("--compare", type=Path, help="determinizm: ikinci koşu dizini")
+    ap.add_argument("--compare", type=Path, help="determinism: second run directory")
     ap.add_argument("--pretty", action="store_true")
     a = ap.parse_args()
     out = analyze(a.run_dir)

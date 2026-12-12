@@ -1,13 +1,13 @@
 /*
- * Faz 2.2b — ns-3 802.11ah lockstep istemcisi (docs/lockstep_design.md §6).
+ * Phase 2.2b — ns-3 802.11ah lockstep client (docs/lockstep_design.md §6).
  *
- * Faz 1B'deki halow_tap_bridge.cc ile aynı HaLow hücresi (1 AP + 1 STA, RAW, AP'de IPv6 UDP echo), fakat:
- *   - RealtimeSimulatorImpl + TapBridge YOK: varsayılan ayrık olaylı simülatör, duvar saatinden bağımsız.
- *   - STA bir "hayalet STA"dır (IP yığını yok): broker'dan gelen IPv6 paketleri t_rx anında
- *     WifiNetDevice::Send(pkt, apMac, 0x86DD) ile RAW linkine enjekte edilir; STA'ya gelen unicast IPv6
- *     çerçeveleri promisc protokol işleyicisi ile yakalanıp READY ile broker'a dönülür.
- *   - Zaman: her ADVANCE{until} için Simulator::Stop(until-Now) + Simulator::Run() -> Now()==until.
- *     Yarı açık pencere [T, until): tam until anında yakalanan paket bir SONRAKİ READY'de gönderilir.
+ * Same HaLow cell as halow_tap_bridge.cc in Phase 1B (1 AP + 1 STA, RAW, IPv6 UDP echo on AP), except:
+ *   - NO RealtimeSimulatorImpl + TapBridge: default discrete-event simulator, independent of wall-clock time.
+ *   - STA is a "ghost STA" (no IP stack): IPv6 packets from the broker are injected into the RAW link
+ *     at time t_rx via WifiNetDevice::Send(pkt, apMac, 0x86DD); unicast IPv6 frames arriving at the STA
+ *     are captured via a promiscuous protocol handler and returned to the broker in READY.
+ *   - Time: for each ADVANCE{until}, Simulator::Stop(until-Now) + Simulator::Run() -> Now()==until.
+ *     Half-open window [T, until): a packet captured at exact time until is sent in the NEXT READY.
  *
  *   ./build/scratch/halow_lockstep_bridge --broker=tcp://127.0.0.1:5555 --name=ns3 --prefix=fd01::/64
  */
@@ -35,7 +35,7 @@ using namespace ns3;
 
 NS_LOG_COMPONENT_DEFINE ("HalowLockstepBridge");
 
-/* ------------------------------------------------------------------ mini JSON (broker v2 mesajları için) */
+/* ------------------------------------------------------------------ mini JSON (for broker v2 messages) */
 struct Json
 {
   enum Type { NUL, BOOL, NUM, STR, ARR, OBJ } type;
@@ -61,7 +61,7 @@ public:
   {
     Json v = Value ();
     Ws ();
-    NS_ABORT_MSG_IF (m_i != m_s.size (), "JSON: fazladan veri");
+    NS_ABORT_MSG_IF (m_i != m_s.size (), "JSON: trailing data");
     return v;
   }
 
@@ -69,8 +69,8 @@ private:
   const std::string &m_s;
   size_t m_i;
   void Ws () { while (m_i < m_s.size () && std::strchr (" \t\r\n", m_s[m_i])) ++m_i; }
-  char Peek () { Ws (); NS_ABORT_MSG_IF (m_i >= m_s.size (), "JSON: beklenmeyen son"); return m_s[m_i]; }
-  void Expect (char c) { NS_ABORT_MSG_IF (Peek () != c, "JSON: '" << c << "' bekleniyordu @" << m_i); ++m_i; }
+  char Peek () { Ws (); NS_ABORT_MSG_IF (m_i >= m_s.size (), "JSON: unexpected end"); return m_s[m_i]; }
+  void Expect (char c) { NS_ABORT_MSG_IF (Peek () != c, "JSON: expected '" << c << "' @" << m_i); ++m_i; }
   bool Lit (const char *w)
   {
     size_t n = std::strlen (w);
@@ -84,7 +84,7 @@ private:
     std::string out;
     while (true)
       {
-        NS_ABORT_MSG_IF (m_i >= m_s.size (), "JSON: kapanmamış dize");
+        NS_ABORT_MSG_IF (m_i >= m_s.size (), "JSON: unterminated string");
         char c = m_s[m_i++];
         if (c == '"') return out;
         if (c != '\\') { out += c; continue; }
@@ -103,7 +103,7 @@ private:
               if (cp < 0x80) out += (char) cp;
               else if (cp < 0x800) { out += (char) (0xC0 | (cp >> 6)); out += (char) (0x80 | (cp & 0x3F)); }
               else { out += (char) (0xE0 | (cp >> 12)); out += (char) (0x80 | ((cp >> 6) & 0x3F));
-                     out += (char) (0x80 | (cp & 0x3F)); }  // vekil çiftler yalnız günlük metninde; birleştirilmez
+                     out += (char) (0x80 | (cp & 0x3F)); }  // surrogate pairs only appear in log text; not combined
               break;
             }
           default: out += e;  // \" \\ \/
@@ -149,7 +149,7 @@ private:
     const char *b = m_s.c_str () + m_i;
     char *e = 0;
     v.num = std::strtoll (b, &e, 10);
-    NS_ABORT_MSG_IF (e == b || *e == '.' || *e == 'e' || *e == 'E', "JSON: tamsayı bekleniyordu @" << m_i);
+    NS_ABORT_MSG_IF (e == b || *e == '.' || *e == 'e' || *e == 'E', "JSON: expected integer @" << m_i);
     v.type = Json::NUM;
     m_i += e - b;
     return v;
@@ -160,7 +160,7 @@ static const Json &
 Req (const Json &o, const char *k, Json::Type t)
 {
   const Json *v = o.Get (k);
-  NS_ABORT_MSG_IF (!v || v->type != t, "protokol: '" << k << "' alanı eksik/yanlış tipte");
+  NS_ABORT_MSG_IF (!v || v->type != t, "protocol: field '" << k << "' missing/wrong type");
   return *v;
 }
 
@@ -188,14 +188,14 @@ ToHex (const uint8_t *b, uint32_t n)
 static std::vector<uint8_t>
 FromHex (const std::string &h)
 {
-  NS_ABORT_MSG_IF (h.size () % 2, "data_hex tek uzunluklu");
+  NS_ABORT_MSG_IF (h.size () % 2, "data_hex has odd length");
   std::vector<uint8_t> o (h.size () / 2);
   for (size_t i = 0; i < o.size (); ++i)
     o[i] = (uint8_t) std::strtoul (h.substr (2 * i, 2).c_str (), 0, 16);
   return o;
 }
 
-/* ------------------------------------------------------------------ günlük (yalnız sanal zaman: deterministik) */
+/* ------------------------------------------------------------------ logging (virtual time only: deterministic) */
 static std::ostream &
 Ev (const char *event)
 {
@@ -203,7 +203,7 @@ Ev (const char *event)
                    << " " << event;
 }
 
-/* ------------------------------------------------------------------ hayalet STA */
+/* ------------------------------------------------------------------ ghost STA */
 struct OutPkt { int64_t t_us; std::string hex; };
 
 static Ptr<WifiNetDevice> g_sta;
@@ -225,7 +225,7 @@ static void
 StaRx (Ptr<NetDevice> dev, Ptr<const Packet> p, uint16_t proto, const Address &from, const Address &to,
        NetDevice::PacketType type)
 {
-  /* yalnız STA'ya adreslenmiş unicast IPv6: AP'nin multicast ND/RA'sı köprüden geçmez (tasarım §6) */
+  /* unicast IPv6 addressed to STA only: AP's multicast ND/RA does not cross the bridge (design §6) */
   if (proto != 0x86DD || type != NetDevice::PACKET_HOST)
     {
       ++g_ignored;
@@ -263,7 +263,7 @@ OnStaTxDrop (Ptr<const Packet> p)
   Ev ("STA_TX_DROP") << " size=" << p->GetSize () << std::endl;
 }
 
-/* ------------------------------------------------------------------ AP IPv6 UDP echo (Faz 1B ile aynı) */
+/* ------------------------------------------------------------------ AP IPv6 UDP echo (same as Phase 1B) */
 static void
 EchoRecv (Ptr<Socket> sock)
 {
@@ -274,7 +274,7 @@ EchoRecv (Ptr<Socket> sock)
       uint32_t len = p->GetSize ();
       uint8_t buf[64] = {0};
       p->CopyData (buf, std::min<uint32_t> (len, sizeof (buf)));
-      /* Telemetri (contiki-side/apps/tsch-udp-sender, big-endian): magic(4) node(2) len(2) seq(4) tx_us(8) asn(4) */
+      /* Telemetry (contiki-side/apps/tsch-udp-sender, big-endian): magic(4) node(2) len(2) seq(4) tx_us(8) asn(4) */
       uint16_t node = (buf[4] << 8) | buf[5];
       uint32_t seq = ((uint32_t) buf[8] << 24) | (buf[9] << 16) | (buf[10] << 8) | buf[11];
       Inet6SocketAddress src = Inet6SocketAddress::ConvertFrom (from);
@@ -324,27 +324,27 @@ main (int argc, char *argv[])
   int recvTimeoutMs = 30000;
 
   CommandLine cmd;
-  cmd.AddValue ("broker", "Broker ZMQ uç noktası (DEALER bağlanır)", broker);
-  cmd.AddValue ("name", "HELLO istemci adı", name);
-  cmd.AddValue ("prefix", "Bu istemcinin IPv6 öneki (broker yönlendirmesi)", prefix);
-  cmd.AddValue ("staMac", "Hayalet STA MAC (AID = son 13 bit; RAW grubu [1..1])", staMac);
-  cmd.AddValue ("apAddr", "AP IPv6 adresi (/64)", apAddr);
-  cmd.AddValue ("tracePrefix", "boş değilse pcap öneki", tracePrefix);
-  cmd.AddValue ("channelWidth", "S1G kanal genişliği MHz (1|2)", channelWidth);
-  cmd.AddValue ("echoPort", "AP UDP echo portu", echoPort);
-  cmd.AddValue ("distance", "AP-STA mesafesi (m)", distance);
-  cmd.AddValue ("beaconUs", "Beacon aralığı (us)", beaconUs);
-  cmd.AddValue ("recvTimeoutMs", "broker yanıt zaman aşımı (ms)", recvTimeoutMs);
+  cmd.AddValue ("broker", "Broker ZMQ endpoint (DEALER connects)", broker);
+  cmd.AddValue ("name", "HELLO client name", name);
+  cmd.AddValue ("prefix", "IPv6 prefix of this client (broker routing)", prefix);
+  cmd.AddValue ("staMac", "Ghost STA MAC (AID = lower 13 bits; RAW group [1..1])", staMac);
+  cmd.AddValue ("apAddr", "AP IPv6 address (/64)", apAddr);
+  cmd.AddValue ("tracePrefix", "pcap prefix if non-empty", tracePrefix);
+  cmd.AddValue ("channelWidth", "S1G channel width in MHz (1|2)", channelWidth);
+  cmd.AddValue ("echoPort", "AP UDP echo port", echoPort);
+  cmd.AddValue ("distance", "AP-STA distance (m)", distance);
+  cmd.AddValue ("beaconUs", "Beacon interval (us)", beaconUs);
+  cmd.AddValue ("recvTimeoutMs", "broker response timeout (ms)", recvTimeoutMs);
   cmd.Parse (argc, argv);
 
-  /* DefaultSimulatorImpl (varsayılan) — RealtimeSimulatorImpl bilinçli olarak KULLANILMIYOR */
+  /* DefaultSimulatorImpl (default) — RealtimeSimulatorImpl is intentionally NOT used */
   GlobalValue::Bind ("ChecksumEnabled", BooleanValue (true));
 
   NodeContainer staNode, apNode;
   staNode.Create (1);
   apNode.Create (1);
 
-  /* ---- Kanal / PHY: Faz 1B ile birebir ---- */
+  /* ---- Channel / PHY: identical to Phase 1B ---- */
   YansWifiChannelHelper chan;
   chan.AddPropagationLoss ("ns3::LogDistancePropagationLossModel", "Exponent", DoubleValue (3.76),
                            "ReferenceLoss", DoubleValue (8.0), "ReferenceDistance", DoubleValue (1.0));
@@ -371,7 +371,7 @@ main (int argc, char *argv[])
   wifi.SetRemoteStationManager ("ns3::ConstantRateWifiManager", "DataMode", StringValue (mode),
                                 "ControlMode", StringValue (mode));
 
-  /* ---- RAW: tek RPS, tek grup AID 1..1, tek slot (Faz 1B ayarı) ---- */
+  /* ---- RAW: single RPS, single group AID 1..1, single slot (Phase 1B config) ---- */
   RPSVector rpsList;
   RPS *rps = new RPS;
   RPS::RawAssignment raw;
@@ -415,7 +415,7 @@ main (int argc, char *argv[])
   phy.Set ("TxPowerEnd", DoubleValue (30.0));
   NetDeviceContainer apDev = wifi.Install (phy, mac, apNode);
 
-  /* Bu çatalda AID = MAC'in son 13 biti (ap-wifi-mac.cc SendAssocResp): 02:00:00:00:00:01 -> AID=1 = RAW [1..1] */
+  /* In this fork, AID = lower 13 bits of MAC (ap-wifi-mac.cc SendAssocResp): 02:00:00:00:00:01 -> AID=1 = RAW [1..1] */
   staDev.Get (0)->SetAddress (Mac48Address (staMac.c_str ()));
 
   MobilityHelper mob;
@@ -427,24 +427,24 @@ main (int argc, char *argv[])
   mob.Install (apNode);
   mob.Install (staNode);
 
-  /* ---- AP: yalnız IPv6, elle link-local, default route -> hayalet STA link-local, PERMANENT ND ---- */
+  /* ---- AP: IPv6-only, manual link-local, default route -> ghost STA link-local, PERMANENT ND ---- */
   InternetStackHelper stack;
   stack.SetIpv4StackInstall (false);
   stack.Install (apNode);
   Ptr<Ipv6> ip6 = apNode.Get (0)->GetObject<Ipv6> ();
   uint32_t ifIdx = ip6->AddInterface (apDev.Get (0));
   ip6->AddAddress (ifIdx, Ipv6InterfaceAddress (Ipv6Address (apAddr.c_str ()), Ipv6Prefix (64)));
-  /* Çatal Mac48Address için link-local'i arayüze eklemiyor (Faz 1B bulgusu) */
+  /* Fork does not add link-local to interface for Mac48Address (Phase 1B finding) */
   ip6->AddAddress (ifIdx, Ipv6InterfaceAddress (Ipv6Address::MakeAutoconfiguredLinkLocalAddress (
                             Mac48Address::ConvertFrom (apDev.Get (0)->GetAddress ())), Ipv6Prefix (64)));
   ip6->SetUp (ifIdx);
   Ipv6Address nextHop = Ipv6Address::MakeAutoconfiguredLinkLocalAddress (Mac48Address (staMac.c_str ()));
   Ipv6StaticRoutingHelper rh;
   rh.GetStaticRouting (ip6)->SetDefaultRoute (nextHop, ifIdx);
-  /* Hayalet STA'nın IP yığını yok, NS'e cevap veremez -> PERMANENT kayıt lockstep'te ZORUNLU */
+  /* Ghost STA has no IP stack and cannot answer NS -> PERMANENT entry is REQUIRED in lockstep */
   {
     Ptr<NdiscCache> nd = apNode.Get (0)->GetObject<Ipv6L3Protocol> ()->GetInterface (ifIdx)->GetNdiscCache ();
-    NS_ABORT_MSG_IF (!nd, "AP NdiscCache yok");
+    NS_ABORT_MSG_IF (!nd, "AP NdiscCache missing");
     NdiscCache::Entry *e = nd->Lookup (nextHop);
     if (!e)
       e = nd->Add (nextHop);
@@ -456,7 +456,7 @@ main (int argc, char *argv[])
   echo->Bind (Inet6SocketAddress (Ipv6Address::GetAny (), echoPort));
   echo->SetRecvCallback (MakeCallback (&EchoRecv));
 
-  /* ---- Hayalet STA ---- */
+  /* ---- Ghost STA ---- */
   g_sta = staDev.Get (0)->GetObject<WifiNetDevice> ();
   g_apMac = Mac48Address::ConvertFrom (apDev.Get (0)->GetAddress ());
   staNode.Get (0)->RegisterProtocolHandler (MakeCallback (&StaRx), 0x86DD, g_sta, true);
@@ -472,7 +472,7 @@ main (int argc, char *argv[])
       phy.EnablePcap (tracePrefix + "-sta", staDev.Get (0), true);
     }
 
-  /* ---- Lockstep döngüsü ---- */
+  /* ---- Lockstep loop ---- */
   void *ctx = zmq_ctx_new ();
   void *sock = zmq_socket (ctx, ZMQ_DEALER);
   int linger = 0;
@@ -496,7 +496,7 @@ main (int argc, char *argv[])
     {
       if (!ZRecv (sock, raw_))
         {
-          std::cerr << "broker " << recvTimeoutMs << " ms yanıt vermedi" << std::endl;
+          std::cerr << "broker did not respond within " << recvTimeoutMs << " ms" << std::endl;
           rc = 2;
           break;
         }
@@ -509,7 +509,7 @@ main (int argc, char *argv[])
           endReason = r && r->type == Json::STR ? r->str : "";
           break;
         }
-      NS_ABORT_MSG_IF (type != "ADVANCE", "beklenmeyen mesaj: " << type);
+      NS_ABORT_MSG_IF (type != "ADVANCE", "unexpected message: " << type);
 
       int64_t until = Req (body, "until_us", Json::NUM).num;
       int64_t now = Simulator::Now ().GetMicroSeconds ();
@@ -521,7 +521,7 @@ main (int argc, char *argv[])
           {
             int64_t trx = Req (pk->arr[i], "t_rx_us", Json::NUM).num;
             NS_ABORT_MSG_IF (trx < now || trx >= until,
-                             "teslim t_rx=" << trx << " pencere [" << now << "," << until << ") dışında");
+                             "delivery t_rx=" << trx << " outside window [" << now << "," << until << ")");
             Simulator::Schedule (MicroSeconds (trx) - Simulator::Now (), &Inject,
                                  FromHex (Req (pk->arr[i], "data_hex", Json::STR).str));
             ++delivered;
@@ -532,7 +532,7 @@ main (int argc, char *argv[])
       if (Simulator::Now () != MicroSeconds (until))
         ++nowMismatch;
 
-      /* [T, until) içinde üretilenleri gönder; tam until anındakiler sonraki pencereye kalır */
+      /* send packets produced within [T, until); those at exact time until remain for the next window */
       std::string pkts;
       std::vector<OutPkt> keep;
       for (size_t i = 0; i < g_outbox.size (); ++i)

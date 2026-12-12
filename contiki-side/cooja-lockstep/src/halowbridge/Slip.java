@@ -4,11 +4,11 @@ import java.io.ByteArrayOutputStream;
 import java.util.function.Consumer;
 
 /**
- * SLIP (RFC 1055) kodlama/çözme ve tunslip6 ile aynı çerçeve sınıflandırması
- * (tools/serial-io/tunslip6.c serial_to_tun): '!' yapılandırma, '?' istek, '\r' hata ayıklama satırı,
- * IPv6 (sürüm 6 + tutarlı payload uzunluğu) veya metin. Çerçeveler arasında gelen düz log metni bir sonraki
- * END ile ayrı bir "metin çerçevesi" olur; Contiki slip_write() her çerçeveyi END ile açıp kapattığından
- * metin bir IPv6 çerçevesine karışmaz.
+ * SLIP (RFC 1055) encoding/decoding and frame classification matching tunslip6
+ * (tools/serial-io/tunslip6.c serial_to_tun): '!' config, '?' request, '\r' debug line,
+ * IPv6 (version 6 + consistent payload length), or text. Plain log text arriving between frames
+ * becomes a separate "text frame" on the next END; since Contiki slip_write() opens and closes
+ * each frame with END, text does not mix into an IPv6 frame.
  */
 public final class Slip {
   public static final int END = 0xC0, ESC = 0xDB, ESC_END = 0xDC, ESC_ESC = 0xDD;
@@ -25,7 +25,7 @@ public final class Slip {
     this.sink = sink;
   }
 
-  /** Seri porttan gelen tek bayt. Tamamlanan çerçeve sink'e verilir. */
+  /** Single byte received from the serial port. Completed frames are passed to sink. */
   public void feed(int b) {
     b &= 0xFF;
     if (b == END) {
@@ -43,7 +43,7 @@ public final class Slip {
       esc = true;
       return;
     }
-    if (frame.size() >= MAX_FRAME) { // çerçevesiz uzun metin: at
+    if (frame.size() >= MAX_FRAME) { // unframed long text: discard
       frame.reset();
       overflow++;
     }
@@ -80,7 +80,7 @@ public final class Slip {
     return Kind.TEXT;
   }
 
-  /** tunslip6'nın '?P' yanıtı: '!' 'P' + önekin ilk 8 baytı (SLIP kodlu). */
+  /** tunslip6 '?P' reply: '!' 'P' + first 8 bytes of the prefix (SLIP-encoded). */
   public static byte[] prefixReply(byte[] prefix16) {
     byte[] r = new byte[10];
     r[0] = '!';

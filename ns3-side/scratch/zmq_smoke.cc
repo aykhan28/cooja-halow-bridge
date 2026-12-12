@@ -1,4 +1,4 @@
-/* Faz 2.0: ns-3 programının libzmq'ya bağlanabildiğini ve DEALER soketi açabildiğini doğrular. */
+/* Phase 2.0: verifies that an ns-3 program can link against libzmq and open a DEALER socket. */
 #include "ns3/core-module.h"
 #include <zmq.h>
 #include <iostream>

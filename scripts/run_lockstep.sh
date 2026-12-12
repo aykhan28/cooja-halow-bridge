@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Faz 2.3/2.4: tek komutla lockstep eş-simülasyon — sync_broker + Cooja (LockstepBridgePlugin) + ns-3.
-# Gerçek zaman, tun/tap, ağ ad alanı veya sudo GEREKMEZ: iki simülatör broker'ın pencereleriyle sanal zamanda ilerler.
+# Phase 2.3/2.4: single-command lockstep co-simulation — sync_broker + Cooja (LockstepBridgePlugin) + ns-3.
+# Real time, tun/tap, network namespace, or sudo are NOT required: both simulators advance in virtual time via broker windows.
 #
-#   scripts/run_lockstep.sh [sanal_s=60] [run_dir=logs/lockstep-<ts>]
+#   scripts/run_lockstep.sh [sim_s=60] [run_dir=logs/lockstep-<ts>]
 #
-# Ortam: NS3=real|fake (real: halow_lockstep_bridge, fake: bridge/fake_client.py echo)  SEED=1
-#        DELTA_US=1000 LINK_US=1000 PORT=5590 TIMEOUT_S=1800
+# Env: NS3=real|fake (real: halow_lockstep_bridge, fake: bridge/fake_client.py echo)  SEED=1
+#      DELTA_US=1000 LINK_US=1000 PORT=5590 TIMEOUT_S=1800
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SIM_S="${1:-60}"
@@ -18,14 +18,14 @@ NS3DIR="$ROOT/third_party/ns-3-802.11ah"
 NS3_BIN="$NS3DIR/build/scratch/halow_lockstep_bridge"
 PLUGIN="$ROOT/contiki-side/cooja-lockstep"
 PY="$ROOT/.venv/bin/python"
-EP="tcp://127.0.0.1:$PORT"   # JeroMQ'nun ipc:// taşıması libzmq ile uyumlu değil → tcp
+EP="tcp://127.0.0.1:$PORT"   # JeroMQ's ipc:// transport is incompatible with libzmq → tcp
 
 [ -f "$PLUGIN/lib/lockstep.jar" ] || "$ROOT/scripts/build_cooja_lockstep.sh"
-[ "$NS3_MODE" = fake ] || [ -x "$NS3_BIN" ] || { echo "ns-3 ikilisi yok: scripts/waf.sh build" >&2; exit 1; }
-if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then echo "port $PORT kullanımda" >&2; exit 1; fi
+[ "$NS3_MODE" = fake ] || [ -x "$NS3_BIN" ] || { echo "ns-3 binary missing: scripts/waf.sh build" >&2; exit 1; }
+if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then echo "port $PORT already in use" >&2; exit 1; fi
 mkdir -p "$RUN_DIR"; RUN_DIR="$(cd "$RUN_DIR" && pwd)"
 
-# Koşuya özel .csc: şablon + mutlak kaynak yolları
+# Run-specific .csc: template + absolute resource paths
 sed -e "s|@BROKER@|$EP|" -e "s|@EVENTS_LOG@|$RUN_DIR/cooja_events.log|" -e "s|@RECV_TIMEOUT_MS@|600000|" \
     -e "s|\[CONFIG_DIR\]|$ROOT/contiki-side/scenarios|g" \
     "$ROOT/contiki-side/scenarios/mvp_lockstep.csc" > "$RUN_DIR/sim.csc"
@@ -53,15 +53,15 @@ else
 fi
 NS3P=$!; PIDS+=("$NS3P")
 
-# Cooja headless; seed komut satırından (aynı seed → aynı Cooja yürütmesi)
+# Cooja headless; seed from command line (same seed → identical Cooja execution)
 setsid "$COOJA/gradlew" --offline --no-daemon --quiet -p "$COOJA" run \
   --args="--no-gui --contiki=$CONTIKI --logdir=$RUN_DIR/cooja --config=$RUN_DIR/cooja.user.properties --random-seed=$SEED $RUN_DIR/sim.csc" \
   > "$RUN_DIR/cooja-stdout.log" 2>&1 &
 COOJAP=$!; PIDS+=("$COOJAP")
 
 T0=$(date +%s)
-# broker biter → istemciler BYE alır; genel zaman aşımı için izleyici
-( sleep "$TIMEOUT_S"; echo "GENEL ZAMAN AŞIMI ${TIMEOUT_S}s" >> "$RUN_DIR/broker.log"
+# broker finishes → clients receive BYE; watchdog for overall timeout
+( sleep "$TIMEOUT_S"; echo "OVERALL TIMEOUT ${TIMEOUT_S}s" >> "$RUN_DIR/broker.log"
   kill "$BROKER" "$NS3P" 2>/dev/null; kill -- -"$COOJAP" 2>/dev/null ) &
 WATCH=$!
 B_RC=0; wait "$BROKER" || B_RC=$?

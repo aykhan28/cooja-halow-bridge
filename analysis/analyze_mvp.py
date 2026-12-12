@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""Faz 1B MVP koşu analizi: PDR, RTT, segment gecikmeleri, saat kayması.
+"""Phase 1B MVP run analysis: PDR, RTT, segment delays, clock drift.
 
     .venv/bin/python analysis/analyze_mvp.py [--run-dir logs/run-YYYYMMDD-HHMMSS] [--pretty]
 
-Girdiler (run dizini, varsayılan: en son logs/run-*):
+Inputs (run directory, default: latest logs/run-*):
   cooja/COOJA.testlog   "COOJA t_us=<sim us> [wall_ms=<host ms>] id=<n> ... APP TX seq=.. / APP RX echo seq=.. rtt_ms=.."
   ns3.log               "NS3 t=<sim s> wall_us=<host us> EVENT k=v ..."
-  mvp.pcap              host tun0 + tap-ns3 (pcapng), tshark ile okunur
-  ns3-ap-1-0.pcap       802.11ah AP PHY pcap (yayın kanıtı)
+  mvp.pcap              host tun0 + tap-ns3 (pcapng), read with tshark
+  ns3-ap-1-0.pcap       802.11ah AP PHY pcap (over-the-air evidence)
 
-Saat kayması:
-  * Cooja: log satırlarında wall_ms varsa DOĞRUDAN ölçülür: offset(t) = (sim - sim0) - (wall - wall0).
-    Sürekli eğim (regresyon) ile duraksamalar (ardışık satırlar arasında wall ilerleyip sim ilerlemeyen
-    basamaklar, > --stall-ms) ayrı raporlanır. wall_ms yoksa (eski koşular) paket TX sim zamanı ile
-    tun0 varış zamanı karşılaştırılır; bu yöntem TSCH gecikmesini de içerir (method=pcap_proxy).
-  * ns-3: offset = (wall_us - wall_us0) - (sim_t - sim_t0); RealtimeSimulatorImpl için ~0 beklenir.
-Tüm ofsetler ilk örneğe göre (0'dan başlar) verilir; mutlak başlangıç farkı ayrıca raporlanmaz.
+Clock drift:
+  * Cooja: if wall_ms is present on log lines, measured DIRECTLY: offset(t) = (sim - sim0) - (wall - wall0).
+    Continuous slope (regression) and stalls (steps between consecutive lines where wall advances without sim
+    advancing, > --stall-ms) are reported separately. Without wall_ms (older runs), packet TX sim time is
+    compared against tun0 arrival time; this method also includes TSCH delay (method=pcap_proxy).
+  * ns-3: offset = (wall_us - wall_us0) - (sim_t - sim_t0); ~0 expected for RealtimeSimulatorImpl.
+All offsets are relative to the first sample (starting at 0); absolute start difference is not reported separately.
 """
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ RE_RX = re.compile(r"APP\s*\]\s*RX echo seq=(\d+) from=(\S+) rtt_ms=(\d+)")
 RE_NS3 = re.compile(r"^NS3 t=([0-9.]+) wall_us=(\d+) (\S+)(.*)$")
 
 
-# ----------------------------------------------------------------------------- yardımcılar
+# ----------------------------------------------------------------------------- helpers
 def percentile(vals, p):
     if not vals:
         return None
@@ -56,7 +56,7 @@ def stats(vals, nd=2):
 
 
 def slope(xs, ys):
-    """En küçük kareler eğimi (dy/dx)."""
+    """Least-squares slope (dy/dx)."""
     n = len(xs)
     if n < 2:
         return None
@@ -66,7 +66,7 @@ def slope(xs, ys):
 
 
 def decode_payload(hex_str):
-    """24 baytlık telemetri (big-endian): magic node len seq tx_us asn -> (node, seq)."""
+    """24-byte telemetry (big-endian): magic node len seq tx_us asn -> (node, seq)."""
     if not hex_str:
         return None
     raw = bytes.fromhex(hex_str.replace(":", ""))
@@ -88,10 +88,10 @@ def tshark_fields(pcap, fields, display_filter=None):
         yield dict(zip(fields, parts))
 
 
-# ----------------------------------------------------------------------------- ayrıştırıcılar
+# ----------------------------------------------------------------------------- parsers
 def parse_cooja(path):
     tx, rx = {}, defaultdict(list)
-    clock = []  # (sim_us, wall_ms) — wall_ms olan satırlar
+    clock = []  # (sim_us, wall_ms) — lines that include wall_ms
     for line in path.open(encoding="utf-8", errors="replace"):
         m = RE_COOJA.search(line)
         if not m:
@@ -121,7 +121,7 @@ def parse_ns3(path):
 
 
 def parse_host_pcap(pcap):
-    """(node, seq) -> {"tun0_up": t, "tap-ns3_up": t, "tap-ns3_dn": t, "tun0_dn": t} (ilk görülme)."""
+    """(node, seq) -> {"tun0_up": t, "tap-ns3_up": t, "tap-ns3_dn": t, "tun0_dn": t} (first seen)."""
     pkts = defaultdict(dict)
     fields = ["frame.time_epoch", "frame.interface_name", "udp.srcport", "udp.dstport", "data.data"]
     for r in tshark_fields(pcap, fields, f"udp.port == {ECHO_PORT}"):
@@ -134,7 +134,7 @@ def parse_host_pcap(pcap):
 
 
 def parse_halow_pcap(pcap):
-    """802.11ah PHY pcap: benzersiz ve yeniden denenen UDP çerçeveleri, yöne göre."""
+    """802.11ah PHY pcap: unique and retried UDP frames, by direction."""
     out = {"up": set(), "dn": set(), "up_frames": 0, "dn_frames": 0, "retries": 0}
     fields = ["wlan.fc.retry", "udp.srcport", "udp.dstport", "data.data"]
     for r in tshark_fields(pcap, fields, f"udp.port == {ECHO_PORT}"):
@@ -147,9 +147,9 @@ def parse_halow_pcap(pcap):
     return out
 
 
-# ----------------------------------------------------------------------------- saat kayması
+# ----------------------------------------------------------------------------- clock drift
 def cooja_drift_direct(clock, stall_ms):
-    """offset = (sim - sim0) - (wall - wall0), ms. Negatif: Cooja duvar saatinin gerisinde."""
+    """offset = (sim - sim0) - (wall - wall0), ms. Negative: Cooja lags behind wall clock."""
     sim0, wall0 = clock[0]
     xs, ys, stalls = [], [], []
     prev = None
@@ -169,7 +169,7 @@ def cooja_drift_direct(clock, stall_ms):
         "span_s": round(span, 2),
         "final_offset_ms": round(ys[-1], 1),
         "slope_ms_per_s": round(slope(xs, ys), 3) if span else None,
-        # duraksamalar çıkarıldıktan sonra kalan sürekli kayma
+        # continuous drift remaining after removing stalls
         "slope_excl_stalls_ms_per_s": round((ys[-1] + stall_total) / span, 3) if span else None,
         "stalls": stalls,
         "stall_total_ms": round(stall_total, 1),
@@ -183,7 +183,7 @@ def cooja_drift_pcap_proxy(tx, host):
     sim0, h0 = pts[0]
     xs = [h - h0 for _, h in pts]
     ys = [(s - sim0) / 1000.0 - (h - h0) * 1000.0 for s, h in pts]
-    return {"method": "pcap_proxy (TSCH gecikmesini içerir)", "samples": len(xs),
+    return {"method": "pcap_proxy (includes TSCH delay)", "samples": len(xs),
             "span_s": round(xs[-1], 2), "final_offset_ms": round(ys[-1], 1),
             "slope_ms_per_s": round(slope(xs, ys), 3)}
 
@@ -196,11 +196,11 @@ def ns3_drift(clock):
             "slope_ms_per_s": round(slope(xs, ys), 4) if len(xs) > 1 else None}
 
 
-# ----------------------------------------------------------------------------- ana akış
+# ----------------------------------------------------------------------------- main flow
 def latest_run():
     runs = sorted(p for p in (ROOT / "logs").glob("run-2*") if p.is_dir())
     if not runs:
-        sys.exit("logs/run-* yok")
+        sys.exit("no logs/run-* found")
     return runs[-1]
 
 
@@ -221,7 +221,7 @@ def analyze(run, stall_ms):
         per_node.append({"node": n, "sent": len(ks), "ap_rx": len(ks & ap_rx), "echo_rx": len(ks & echo),
                          "dup_echo": sum(len(rx[k]) - 1 for k in ks & echo)})
 
-    # kayıpların konumu: paketin görüldüğü son nokta
+    # loss location: last point where the packet was observed
     hops_up = ["tun0_up", "tap-ns3_up"]
     losses = defaultdict(list)
     for k in sorted(sent):
@@ -259,8 +259,8 @@ def analyze(run, stall_ms):
     halow_crossed = len(sent & air["up"])
     return {
         "run": str(run.relative_to(ROOT)),
-        "verdict": (f"{halow_crossed}/{n_sent} TSCH UDP paketi 802.11ah RAW üzerinden AP'ye ulaştı "
-                    f"(AP ECHO_RX {n_ap}); {n_echo}/{n_sent} echo düğüme döndü"),
+        "verdict": (f"{halow_crossed}/{n_sent} TSCH UDP packets reached AP over 802.11ah RAW "
+                    f"(AP ECHO_RX {n_ap}); {n_echo}/{n_sent} echoes returned to node"),
         "per_node": per_node,
         "totals": {"sent": n_sent, "ap_rx": n_ap, "echo_rx": n_echo,
                    "uplink_pdr": round(n_ap / n_sent, 4) if n_sent else None,
@@ -278,8 +278,8 @@ def analyze(run, stall_ms):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--run-dir", type=Path, help="varsayılan: en son logs/run-*")
-    ap.add_argument("--stall-ms", type=float, default=200.0, help="duraksama eşiği (ms)")
+    ap.add_argument("--run-dir", type=Path, help="default: latest logs/run-*")
+    ap.add_argument("--stall-ms", type=float, default=200.0, help="stall threshold (ms)")
     ap.add_argument("--pretty", action="store_true")
     a = ap.parse_args(argv)
     run = (a.run_dir if a.run_dir else latest_run()).resolve()

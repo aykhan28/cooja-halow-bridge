@@ -1,7 +1,7 @@
 /*
- * Faz 2.0: JeroMQ (saf Java) DEALER <-> pyzmq ROUTER birlikte çalışabilirlik testi.
+ * Phase 2.0: JeroMQ (pure Java) DEALER <-> pyzmq ROUTER interoperability test.
  *   java -cp 'third_party/jeromq/*' contiki-side/cooja-lockstep/test/JeromqSmoke.java <endpoint>
- * HELLO gönderir, broker'dan bir yanıt bekler (3 s), "JEROMQ_SMOKE ok ..." basar; aksi halde çıkış kodu 1.
+ * Sends HELLO, waits for a reply from the broker (3 s), and prints "JEROMQ_SMOKE ok ..."; otherwise exits with code 1.
  */
 import org.zeromq.SocketType;
 import org.zeromq.ZContext;

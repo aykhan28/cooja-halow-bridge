@@ -1,20 +1,20 @@
-"""ZeroMQ lockstep zaman senkronizasyon broker'ı — protokol v2 (docs/lockstep_design.md).
+"""ZeroMQ lockstep time-synchronization broker — protocol v2 (docs/lockstep_design.md).
 
     python3 -m bridge.sync_broker --bind tcp://127.0.0.1:5555 --clients cooja ns3 \
         --window-us 1000 --link-delay-us 1000 --end-us 60000000 \
         --trace logs/run-x/lockstep_trace.jsonl --csv logs/run-x/lockstep.csv
 
-Algoritma (yarı açık pencereler [T, T+Δ)):
-  1. Tüm istemciler HELLO{name, proto:2, prefixes} der.
-  2. Broker her istemciye ADVANCE{until=T+Δ, pkts=teslimler} yollar.
-  3. İstemci [T, until) olaylarını işler, bu pencerede ürettiği IPv6 paketlerini READY{t_us=until, pkts} ile döner.
-  4. Her paket hedef IPv6 adresinin önekine göre (en uzun eşleşme) hedef istemciye yönlendirilir,
-     t_rx = t_tx + L ile beklemeye alınır ve t_rx'i içeren pencerenin ADVANCE'ında teslim edilir.
-     Δ <= L ise t_rx >= sonraki pencere başı her zaman sağlanır (nedensellik hatası 0); Δ > L'de geç kalan
-     paket pencere başına çekilir ve late_us olarak sayılır.
-  5. Teslim sırası deterministiktir: (t_rx_us, gönderen adı, gönderen içi sıra) — ZMQ mesaj varış sırasından bağımsız.
+Algorithm (half-open windows [T, T+Δ)):
+  1. All clients send HELLO{name, proto:2, prefixes}.
+  2. The broker sends ADVANCE{until=T+Δ, pkts=deliveries} to each client.
+  3. Each client processes events in [T, until) and returns IPv6 packets produced in that window via READY{t_us=until, pkts}.
+  4. Each packet is routed to its destination client by longest-prefix match on the destination IPv6 address,
+     queued with t_rx = t_tx + L, and delivered in the ADVANCE for the window containing t_rx.
+     When Δ <= L, t_rx >= next window start always holds (zero causality error); when Δ > L, a late
+     packet is clamped to the window start and counted in late_us.
+  5. Delivery order is deterministic: (t_rx_us, sender name, per-sender index) — independent of ZMQ message arrival order.
 
-Yönlendirme/teslim mantığı soketsiz `LockstepCore` sınıfındadır (birim testleri); `run()` ZMQ ROUTER sarmalayıcısıdır.
+Routing/delivery logic lives in the socketless `LockstepCore` class (unit-tested); `run()` is the ZMQ ROUTER wrapper.
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
-if __package__ in (None, ""):  # `python bridge/sync_broker.py` olarak çalıştırıldığında
+if __package__ in (None, ""):  # when run as `python bridge/sync_broker.py`
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from bridge.protocol import (BYE, HELLO, PROTO_VERSION, READY, Msg, ProtocolError,
                                  advance, bye, ipv6_endpoints)
@@ -43,7 +43,7 @@ log = logging.getLogger("sync_broker")
 class _Pending:
     t_rx_us: int
     src_client: str
-    src_index: int          # gönderenin READY'sindeki sıra (deterministik eşitlik bozucu)
+    src_index: int          # index in sender's READY (deterministic tie-breaker)
     t_tx_us: int = field(compare=False)
     dst_client: str = field(compare=False)
     src: str = field(compare=False)
@@ -62,45 +62,45 @@ class Stats:
     drop_multicast: int = 0
     drop_loop: int = 0
     drop_malformed: int = 0
-    drop_end: int = 0  # simülasyon bitişinde teslim edilmemiş
+    drop_end: int = 0  # undelivered at simulation end
 
     def as_dict(self) -> dict[str, int]:
         return dict(self.__dict__)
 
 
 class LockstepCore:
-    """Soketsiz lockstep durum makinesi: pencere sayacı, önek yönlendirme, gecikmeli toplu teslim."""
+    """Socketless lockstep state machine: window counter, prefix routing, delayed batched delivery."""
 
     def __init__(self, window_us: int, link_delay_us: int, end_us: int):
         if window_us <= 0 or link_delay_us < 0 or end_us <= 0:
-            raise ValueError("window_us > 0, link_delay_us >= 0, end_us > 0 olmalı")
+            raise ValueError("window_us > 0, link_delay_us >= 0, end_us > 0 required")
         self.window_us = window_us
         self.link_delay_us = link_delay_us
         self.end_us = end_us
-        self.t_us = 0  # mevcut pencere başı T
+        self.t_us = 0  # current window start T
         self.routes: list[tuple[ipaddress.IPv6Network, str]] = []
         self.clients: list[str] = []
         self.pending: list[_Pending] = []
         self.stats = Stats()
         if window_us > link_delay_us:
-            log.warning("Δ=%dus > L=%dus: paketler pencere başına çekilebilir (late_us); kesinlik için Δ <= L",
+            log.warning("Δ=%dus > L=%dus: packets may be clamped to window start (late_us); use Δ <= L for exactness",
                         window_us, link_delay_us)
 
-    # ---- kayıt ----
+    # ---- registration ----
     def register(self, hello_body: dict[str, Any]) -> str:
         name = hello_body.get("name")
         if hello_body.get("proto") != PROTO_VERSION:
-            raise ProtocolError(f"{name}: proto={hello_body.get('proto')} (beklenen {PROTO_VERSION})")
+            raise ProtocolError(f"{name}: proto={hello_body.get('proto')} (expected {PROTO_VERSION})")
         if not name or name in self.clients:
-            raise ProtocolError(f"geçersiz/tekrarlanan istemci adı: {name!r}")
+            raise ProtocolError(f"invalid or duplicate client name: {name!r}")
         for p in hello_body.get("prefixes", []):
             net = ipaddress.IPv6Network(p, strict=False)
-            # iç içe önekler serbest (en uzun önek kazanır); aynı öneki iki istemci sahiplenemez
+            # nested prefixes are allowed (longest prefix wins); two clients cannot own the same prefix
             for other, owner in self.routes:
                 if net == other:
-                    raise ProtocolError(f"{name} öneki {net} zaten {owner} istemcisine ait")
+                    raise ProtocolError(f"{name} prefix {net} is already owned by client {owner}")
             self.routes.append((net, name))
-        self.routes.sort(key=lambda r: r[0].prefixlen, reverse=True)  # en uzun önek önce
+        self.routes.sort(key=lambda r: r[0].prefixlen, reverse=True)  # longest prefix first
         self.clients.append(name)
         return name
 
@@ -110,7 +110,7 @@ class LockstepCore:
                 return owner
         return None
 
-    # ---- pencere ----
+    # ---- window ----
     @property
     def until_us(self) -> int:
         return min(self.t_us + self.window_us, self.end_us)
@@ -120,7 +120,7 @@ class LockstepCore:
         return self.t_us >= self.end_us
 
     def deliveries_for_window(self) -> dict[str, list[dict[str, Any]]]:
-        """Mevcut pencere [T, until) için her istemcinin teslim listesi; teslim edilenler kuyruktan çıkar."""
+        """Deliveries for each client in current window [T, until); delivered items are removed from the queue."""
         T, until = self.t_us, self.until_us
         out: dict[str, list[dict[str, Any]]] = {c: [] for c in self.clients}
         keep: list[_Pending] = []
@@ -129,7 +129,7 @@ class LockstepCore:
                 keep.append(p)
                 continue
             t_rx = p.t_rx_us
-            if t_rx < T:  # yalnızca Δ > L'de olabilir
+            if t_rx < T:  # can only happen when Δ > L
                 self.stats.late += 1
                 self.stats.late_us_max = max(self.stats.late_us_max, T - t_rx)
                 t_rx = T
@@ -140,22 +140,22 @@ class LockstepCore:
         return out
 
     def on_ready(self, name: str, body: dict[str, Any]) -> None:
-        """Bir istemcinin READY'sini doğrula ve paketlerini yönlendirme kuyruğuna al."""
+        """Validate a client's READY message and enqueue its packets for routing."""
         if body.get("t_us") != self.until_us:
-            raise ProtocolError(f"{name} READY t_us={body.get('t_us')} beklenen {self.until_us}")
+            raise ProtocolError(f"{name} READY t_us={body.get('t_us')} expected {self.until_us}")
         for idx, pk in enumerate(body.get("pkts", [])):
             t_tx = int(pk["t_tx_us"])
             if not (self.t_us <= t_tx < self.until_us):
-                raise ProtocolError(f"{name} paket t_tx={t_tx} pencere [{self.t_us},{self.until_us}) dışında")
+                raise ProtocolError(f"{name} packet t_tx={t_tx} outside window [{self.t_us},{self.until_us})")
             try:
                 data = bytes.fromhex(pk["data_hex"])
                 src, dst = ipv6_endpoints(data)
             except (ValueError, ProtocolError) as e:
                 self.stats.drop_malformed += 1
-                log.warning("%s bozuk paket düşürüldü: %s", name, e)
+                log.warning("%s dropped malformed packet: %s", name, e)
                 continue
             if dst.is_multicast:
-                self.stats.drop_multicast += 1  # ND/MLD bağlantı-yerel; köprü L3 yönlendirir
+                self.stats.drop_multicast += 1  # ND/MLD is link-local; bridge routes at L3
                 continue
             owner = self.route(dst)
             if owner is None:
@@ -176,7 +176,7 @@ class LockstepCore:
 
 
 class _Writers:
-    """Deterministik iz (JSONL, duvar saati yok) ve pencere başı CSV (duvar saati dahil)."""
+    """Deterministic trace (JSONL, no wall clock) and per-window CSV (including wall clock)."""
 
     def __init__(self, trace: Path | None, csv: Path | None):
         self.trace = trace.open("w") if trace else None
@@ -202,7 +202,7 @@ class _Writers:
 def run(bind: str, clients: Iterable[str], window_us: int, link_delay_us: int, end_us: int,
         trace: Path | None = None, csv: Path | None = None, recv_timeout_ms: int = 30000,
         hello_timeout_ms: int | None = None) -> dict[str, Any]:
-    """ZMQ ROUTER döngüsü. Dönüş: {"ok": bool, "reason": str, "stats": {...}, "t_us": int}."""
+    """ZMQ ROUTER loop. Returns: {"ok": bool, "reason": str, "stats": {...}, "t_us": int}."""
     import zmq
 
     expected = list(clients)
@@ -210,7 +210,7 @@ def run(bind: str, clients: Iterable[str], window_us: int, link_delay_us: int, e
     ctx = zmq.Context.instance()
     sock = ctx.socket(zmq.ROUTER)
     sock.setsockopt(zmq.LINGER, 1000)
-    sock.RCVTIMEO = hello_timeout_ms or recv_timeout_ms  # istemci başlangıcı (Cooja derleme) uzun sürebilir
+    sock.RCVTIMEO = hello_timeout_ms or recv_timeout_ms  # client startup (Cooja build) may take a while
     sock.bind(bind)
     ident: dict[str, bytes] = {}
     out = _Writers(trace, csv)
@@ -228,7 +228,7 @@ def run(bind: str, clients: Iterable[str], window_us: int, link_delay_us: int, e
         while len(ident) < len(expected):
             zid, m = recv()
             if m.type != HELLO or m.body.get("name") not in expected:
-                raise ProtocolError(f"HELLO bekleniyordu: {m}")
+                raise ProtocolError(f"expected HELLO: {m}")
             ident[core.register(m.body)] = zid
             log.info("HELLO %s prefixes=%s", m.body["name"], m.body.get("prefixes"))
         names_by_zid = {v: k for k, v in ident.items()}
@@ -247,10 +247,10 @@ def run(bind: str, clients: Iterable[str], window_us: int, link_delay_us: int, e
                 if m.type == BYE:
                     raise _ClientBye(name, m.body.get("reason", ""))
                 if m.type != READY or name not in waiting:
-                    raise ProtocolError(f"{name}: READY bekleniyordu, gelen {m.type}")
+                    raise ProtocolError(f"{name}: expected READY, got {m.type}")
                 ready_bodies[name] = m.body
                 waiting.discard(name)
-            for c in sorted(ready_bodies):  # varış sırasından bağımsız işleme
+            for c in sorted(ready_bodies):  # process independently of arrival order
                 core.on_ready(c, ready_bodies[c])
             core.advance_window()
     except _ClientBye as e:
@@ -260,17 +260,17 @@ def run(bind: str, clients: Iterable[str], window_us: int, link_delay_us: int, e
         log.error(reason)
     except zmq.Again:
         ok, reason = False, "timeout"
-        log.error("istemci yanıt vermedi (%d ms)", recv_timeout_ms)
+        log.error("client did not respond (%d ms)", recv_timeout_ms)
     finally:
         for c in ident:
             try:
                 send(c, bye(reason))
-            except Exception:  # noqa: BLE001 — kapanışta en iyi çaba
+            except Exception:  # noqa: BLE001 — best effort on shutdown
                 pass
         out.close()
         sock.close()
     result = {"ok": ok, "reason": reason, "t_us": core.t_us, "stats": core.stats.as_dict()}
-    log.info("bitti %s", result)
+    log.info("finished %s", result)
     return result
 
 
@@ -284,13 +284,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bind", default="tcp://127.0.0.1:5555")
     ap.add_argument("--clients", nargs="+", default=["cooja", "ns3"])
-    ap.add_argument("--window-us", type=int, default=1000, help="pencere Δ (us)")
-    ap.add_argument("--link-delay-us", type=int, default=1000, help="bağlantı gecikmesi L (us), Δ <= L önerilir")
+    ap.add_argument("--window-us", type=int, default=1000, help="window Δ (us)")
+    ap.add_argument("--link-delay-us", type=int, default=1000, help="link delay L (us), Δ <= L recommended")
     ap.add_argument("--end-us", type=int, default=60_000_000)
-    ap.add_argument("--trace", type=Path, help="deterministik teslim izi (JSONL)")
-    ap.add_argument("--csv", type=Path, help="pencere başı CSV (duvar saati dahil)")
+    ap.add_argument("--trace", type=Path, help="deterministic delivery trace (JSONL)")
+    ap.add_argument("--csv", type=Path, help="per-window CSV (including wall clock)")
     ap.add_argument("--recv-timeout-ms", type=int, default=30000)
-    ap.add_argument("--hello-timeout-ms", type=int, help="HELLO bekleme zaman aşımı (varsayılan: recv)")
+    ap.add_argument("--hello-timeout-ms", type=int, help="HELLO wait timeout (default: recv)")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,

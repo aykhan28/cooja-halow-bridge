@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Faz 2.3: Cooja lockstep eklentisini derle (Cooja build'ine dokunmadan, cooja.jar'a karşı javac).
-# cooja.jar Java 25 ile derlendiğinden Gradle'ın Cooja için indirdiği JDK 25 toolchain'i kullanılır.
-# Çıktı: contiki-side/cooja-lockstep/lib/{lockstep.jar, jeromq-0.6.0.jar, jnacl-1.0.0.jar}
+# Phase 2.3: Build the Cooja lockstep plugin (without touching the Cooja build, javac against cooja.jar).
+# Since cooja.jar is compiled with Java 25, use the JDK 25 toolchain downloaded by Gradle for Cooja.
+# Output: contiki-side/cooja-lockstep/lib/{lockstep.jar, jeromq-0.6.0.jar, jnacl-1.0.0.jar}
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 COOJA="$ROOT/third_party/contiki-ng/tools/cooja"
 P="$ROOT/contiki-side/cooja-lockstep"
 JDK="${JDK25:-$(dirname "$(dirname "$(find "$HOME/.gradle/jdks" -maxdepth 3 -path '*25*' -name javac -type f | head -1)")")}"
-[ -x "$JDK/bin/javac" ] || { echo "JDK 25 bulunamadı (JDK25=... ile verin)" >&2; exit 1; }
-[ -f "$COOJA/build/libs/cooja.jar" ] || { echo "cooja.jar yok: Cooja'yı derleyin" >&2; exit 1; }
+[ -x "$JDK/bin/javac" ] || { echo "JDK 25 not found (specify via JDK25=...)" >&2; exit 1; }
+[ -f "$COOJA/build/libs/cooja.jar" ] || { echo "cooja.jar missing: build Cooja first" >&2; exit 1; }
 "$ROOT/scripts/fetch_deps.sh"
 CP="$COOJA/build/libs/cooja.jar:$COOJA/build/libs/lib/*:$ROOT/third_party/jeromq/*"
 rm -rf "$P/build" && mkdir -p "$P/build/classes" "$P/lib"

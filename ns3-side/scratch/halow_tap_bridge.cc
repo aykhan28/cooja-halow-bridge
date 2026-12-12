@@ -1,18 +1,18 @@
 /*
- * cooja-halow-bridge — Faz 1B MVP
+ * cooja-halow-bridge — Phase 1B MVP
  *
- * 1 adet 802.11ah AP + 1 adet 802.11ah STA, tek RAW grubu, RealtimeSimulatorImpl.
- * STA'nın WifiNetDevice'ı TapBridge (UseLocal) ile host'taki önceden yaratılmış
- * `tap-ns3` arayüzüne bağlanır: host'tan tap'e giren IPv6 paketleri STA'dan 802.11ah
- * üzerinden AP'ye gider. AP'de IPv6 UDP echo yanıtlayıcı vardır.
+ * 1x 802.11ah AP + 1x 802.11ah STA, single RAW group, RealtimeSimulatorImpl.
+ * The STA's WifiNetDevice connects via TapBridge (UseLocal) to a pre-created
+ * `tap-ns3` interface on the host: IPv6 packets entering the tap from the host travel from the STA over 802.11ah
+ * to the AP. The AP hosts an IPv6 UDP echo responder.
  *
  *   Host (tap-ns3, fd01::2 + fe80::ff:fe00:1, MAC=staMac) ==TapBridge== STA ~~802.11ah RAW~~ AP (fd01::1, UDP echo)
  *
- * UseLocal modu ns-3 cihaz MAC'ini tap'in MAC'iyle değiştirir; AP'nin AID tablosu bozulmasın
- * diye STA MAC'i baştan `--staMac` ile sabitlenir ve host tap'i aynı MAC ile yaratılır.
- * AID = MAC'in son 13 biti olduğundan staMac, RAW grubundaki AID ile uyumlu olmalıdır (varsayılan AID=1).
+ * UseLocal mode replaces the ns-3 device MAC with the tap's MAC; to avoid corrupting the AP's AID table,
+ * the STA MAC is pinned upfront via `--staMac` and the host tap is created with the same MAC.
+ * Since AID = lower 13 bits of the MAC, staMac must match the AID in the RAW group (default AID=1).
  *
- * Log satırları (stdout, logs/ns3.log):
+ * Log lines (stdout, logs/ns3.log):
  *   NS3 t=<sim_s> wall_us=<epoch_us> EVENT key=value ...
  */
 #include "ns3/core-module.h"
@@ -50,7 +50,7 @@ Ev (const char *event)
                    << " " << event;
 }
 
-/* ---- IPv6 UDP echo (UdpEchoServer yalnızca-IPv6 düğümde Ipv4 arayüzüne erişip çöküyor) ---- */
+/* ---- IPv6 UDP echo (UdpEchoServer accesses the Ipv4 interface on an IPv6-only node and crashes) ---- */
 static void
 EchoRecv (Ptr<Socket> sock)
 {
@@ -61,7 +61,7 @@ EchoRecv (Ptr<Socket> sock)
       uint32_t len = p->GetSize ();
       uint8_t buf[64] = {0};
       p->CopyData (buf, std::min<uint32_t> (len, sizeof (buf)));
-      /* Telemetri biçimi (contiki-side/apps/tsch-udp-sender, big-endian): magic(4) node(2) len(2) seq(4) tx_us(8) asn(4) */
+      /* Telemetry format (contiki-side/apps/tsch-udp-sender, big-endian): magic(4) node(2) len(2) seq(4) tx_us(8) asn(4) */
       uint32_t magic = (buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3];
       uint16_t node = (buf[4] << 8) | buf[5];
       uint32_t seq = (buf[8] << 24) | (buf[9] << 16) | (buf[10] << 8) | buf[11];
@@ -89,7 +89,7 @@ OnDeAssoc (std::string ctx, Mac48Address bssid)
 static void
 OnPhyTxBegin (std::string role, Ptr<const Packet> p)
 {
-  /* yalnızca veri boyutundaki çerçeveler (beacon/ack gürültüsünü azaltmak için > 80 bayt) */
+  /* data-sized frames only (> 80 bytes to reduce beacon/ack noise) */
   if (p->GetSize () > 80)
     Ev ("PHY_TX") << " role=" << role << " size=" << p->GetSize () << std::endl;
 }
@@ -107,9 +107,9 @@ main (int argc, char *argv[])
   std::string tapName = "tap-ns3";
   std::string staMac = "02:00:00:00:00:01";
   std::string apAddr = "fd01::1";
-  std::string hostAddr = "auto";  // auto: staMac'ten türetilen host tap link-local (fe80::..)
+  std::string hostAddr = "auto";  // auto: host tap link-local (fe80::..) derived from staMac
   std::string tracePrefix = "logs/ns3";
-  uint32_t channelWidth = 1;   // MHz: 1 veya 2
+  uint32_t channelWidth = 1;   // MHz: 1 or 2
   uint16_t echoPort = 9000;
   double simTime = 90.0;
   double distance = 10.0;
@@ -119,22 +119,22 @@ main (int argc, char *argv[])
   bool staticNeighbor = true;
 
   CommandLine cmd;
-  cmd.AddValue ("tapName", "Host'ta önceden yaratılmış TAP arayüzü", tapName);
-  cmd.AddValue ("staMac", "STA MAC (host tap ile aynı olmalı)", staMac);
-  cmd.AddValue ("apAddr", "AP IPv6 adresi (/64)", apAddr);
+  cmd.AddValue ("tapName", "Pre-created TAP interface on the host", tapName);
+  cmd.AddValue ("staMac", "STA MAC (must match the host tap)", staMac);
+  cmd.AddValue ("apAddr", "AP IPv6 address (/64)", apAddr);
   cmd.AddValue ("hostAddr", "AP default route next-hop (auto = host tap link-local, staMac EUI-64)", hostAddr);
-  cmd.AddValue ("tracePrefix", "pcap/ascii iz dosyası öneki", tracePrefix);
-  cmd.AddValue ("channelWidth", "S1G kanal genişliği MHz (1|2)", channelWidth);
-  cmd.AddValue ("echoPort", "AP UDP echo portu", echoPort);
-  cmd.AddValue ("simTime", "Simülasyon süresi (s)", simTime);
-  cmd.AddValue ("distance", "AP-STA mesafesi (m)", distance);
-  cmd.AddValue ("beaconUs", "Beacon aralığı (us)", beaconUs);
-  cmd.AddValue ("useTap", "STA cihazını TapBridge ile host tap'e bağla", useTap);
-  cmd.AddValue ("realtime", "RealtimeSimulatorImpl kullan (hata ayıklama için kapatılabilir)", realtime);
-  cmd.AddValue ("staticNeighbor", "AP'de next-hop için kalıcı ND kaydı (uyuyan STA multicast NS kaçırır)", staticNeighbor);
+  cmd.AddValue ("tracePrefix", "pcap/ascii trace file prefix", tracePrefix);
+  cmd.AddValue ("channelWidth", "S1G channel width in MHz (1|2)", channelWidth);
+  cmd.AddValue ("echoPort", "AP UDP echo port", echoPort);
+  cmd.AddValue ("simTime", "Simulation duration (s)", simTime);
+  cmd.AddValue ("distance", "AP-STA distance (m)", distance);
+  cmd.AddValue ("beaconUs", "Beacon interval (us)", beaconUs);
+  cmd.AddValue ("useTap", "Attach the STA device to the host tap via TapBridge", useTap);
+  cmd.AddValue ("realtime", "Use RealtimeSimulatorImpl (can be disabled for debugging)", realtime);
+  cmd.AddValue ("staticNeighbor", "Permanent ND entry on the AP for next-hop (sleeping STA misses multicast NS)", staticNeighbor);
   cmd.Parse (argc, argv);
 
-  NS_ABORT_MSG_IF (channelWidth != 1 && channelWidth != 2, "channelWidth 1 veya 2 olmalı");
+  NS_ABORT_MSG_IF (channelWidth != 1 && channelWidth != 2, "channelWidth must be 1 or 2");
 
   if (realtime)
     GlobalValue::Bind ("SimulatorImplementationType", StringValue ("ns3::RealtimeSimulatorImpl"));
@@ -144,7 +144,7 @@ main (int argc, char *argv[])
   staNode.Create (1);
   apNode.Create (1);
 
-  /* ---- Kanal / PHY (scratch/test/s1g-test-tim-raw.cc ile aynı model) ---- */
+  /* ---- Channel / PHY (same model as scratch/test/s1g-test-tim-raw.cc) ---- */
   YansWifiChannelHelper chan;
   chan.AddPropagationLoss ("ns3::LogDistancePropagationLossModel", "Exponent", DoubleValue (3.76),
                            "ReferenceLoss", DoubleValue (8.0), "ReferenceDistance", DoubleValue (1.0));
@@ -171,15 +171,15 @@ main (int argc, char *argv[])
   wifi.SetRemoteStationManager ("ns3::ConstantRateWifiManager", "DataMode", StringValue (mode),
                                 "ControlMode", StringValue (mode));
 
-  /* ---- RAW: tek RPS, tek RAW grubu, AID 1..1, tek slot ≈ beacon aralığı ---- */
+  /* ---- RAW: single RPS, single RAW group, AID 1..1, single slot ≈ beacon interval ---- */
   RPSVector rpsList;
   RPS *rps = new RPS;
   RPS::RawAssignment raw;
   raw.SetRawControl (0);
   raw.SetSlotCrossBoundary (1);
-  raw.SetSlotFormat (1);                       // SetSlotDurationCount/SetSlotNum'dan önce
-  // slot süresi = 500 + 120*count us; beacon iletimi (~2.2 ms) ve AP'nin RAW başlangıç ofseti (5.6 ms)
-  // için pay bırak, aksi halde slot bir sonraki beacon ile çakışır
+  raw.SetSlotFormat (1);                       // must precede SetSlotDurationCount/SetSlotNum
+  // slot duration = 500 + 120*count us; leave margin for beacon transmission (~2.2 ms) and AP's RAW start offset (5.6 ms),
+  // otherwise the slot overlaps with the next beacon
   uint16_t slotCount = (beaconUs - 500 - 6000) / 120;
   if (slotCount > 2047) slotCount = 2047;
   raw.SetSlotDurationCount (slotCount);
@@ -217,9 +217,9 @@ main (int argc, char *argv[])
   phy.Set ("TxPowerEnd", DoubleValue (30.0));
   NetDeviceContainer apDev = wifi.Install (phy, mac, apNode);
 
-  /* UseLocal MAC değişimi AID tablosunu bozmasın: STA MAC'i host tap ile aynı yap.
-   * DİKKAT: bu çatalda AP, AID'yi MAC'in son 13 bitinden türetir (ap-wifi-mac.cc SendAssocResp):
-   * 02:00:00:00:00:01 -> AID=1, yani yukarıdaki RAW grubu [1..1] ile eşleşmeli. */
+  /* Prevent UseLocal MAC replacement from corrupting the AID table: set STA MAC equal to the host tap.
+   * NOTE: in this fork, the AP derives AID from the lower 13 bits of the MAC (ap-wifi-mac.cc SendAssocResp):
+   * 02:00:00:00:00:01 -> AID=1, so it must match the RAW group [1..1] above. */
   staDev.Get (0)->SetAddress (Mac48Address (staMac.c_str ()));
 
   MobilityHelper mob;
@@ -231,33 +231,33 @@ main (int argc, char *argv[])
   mob.Install (apNode);
   mob.Install (staNode);
 
-  /* ---- AP: yalnızca IPv6 yığın + statik adres + default route -> host tap ---- */
+  /* ---- AP: IPv6-only stack + static address + default route -> host tap ---- */
   InternetStackHelper stack;
   stack.SetIpv4StackInstall (false);
   stack.Install (apNode);
   Ptr<Ipv6> ip6 = apNode.Get (0)->GetObject<Ipv6> ();
   uint32_t ifIdx = ip6->AddInterface (apDev.Get (0));
   ip6->AddAddress (ifIdx, Ipv6InterfaceAddress (Ipv6Address (apAddr.c_str ()), Ipv6Prefix (64)));
-  /* Bu çatalda Ipv6Interface::DoSetup Mac48Address için link-local'i arayüze EKLEMİYOR
-   * (yalnızca m_linkLocalAddress'e yazıyor); yoksa ND, global next-hop'u çözemez ve link-local
-   * hedefli NA geldiğinde "No link-local address found" assert'i ile ns-3 çöker. */
+  /* In this fork, Ipv6Interface::DoSetup does NOT add the link-local address to the interface for Mac48Address
+   * (it only writes to m_linkLocalAddress); otherwise ND cannot resolve the global next-hop and ns-3 crashes
+   * with a "No link-local address found" assertion when a link-local-targeted NA arrives. */
   ip6->AddAddress (ifIdx, Ipv6InterfaceAddress (Ipv6Address::MakeAutoconfiguredLinkLocalAddress (
                             Mac48Address::ConvertFrom (apDev.Get (0)->GetAddress ())), Ipv6Prefix (64)));
   ip6->SetUp (ifIdx);
   Ipv6StaticRoutingHelper rh;
-  /* Next-hop link-local olmalı: host AP ile link-local'den konuşur (NS/NUD), AP bu komşuyu zaten öğrenir.
-   * Global next-hop (fd01::2) multicast NS gerektirir; TIM ile uyuyan STA bunu kaçırabilir. */
+  /* Next-hop must be link-local: the host talks to the AP via link-local (NS/NUD), so the AP already learns this neighbor.
+   * A global next-hop (fd01::2) requires multicast NS, which a STA sleeping with TIM may miss. */
   Ipv6Address nextHop = hostAddr == "auto"
       ? Ipv6Address::MakeAutoconfiguredLinkLocalAddress (Mac48Address (staMac.c_str ()))
       : Ipv6Address (hostAddr.c_str ());
   rh.GetStaticRouting (ip6)->SetDefaultRoute (nextHop, ifIdx);
 
-  /* Statik (PERMANENT) komşu kaydı: next-hop -> STA/tap MAC. AP'nin multicast NS'i TIM ile uyuyan
-   * STA tarafından çoğunlukla kaçırılıyor ve echo yanıtları ND'de takılı kalıyordu. */
+  /* Static (PERMANENT) neighbor entry: next-hop -> STA/tap MAC. Multicast NS from the AP was frequently missed
+   * by the STA sleeping with TIM, causing echo replies to stall in ND. */
   if (staticNeighbor)
     {
       Ptr<NdiscCache> nd = apNode.Get (0)->GetObject<Ipv6L3Protocol> ()->GetInterface (ifIdx)->GetNdiscCache ();
-      NS_ABORT_MSG_IF (!nd, "AP NdiscCache yok");
+      NS_ABORT_MSG_IF (!nd, "AP NdiscCache missing");
       NdiscCache::Entry *e = nd->Lookup (nextHop);
       if (!e)
         e = nd->Add (nextHop);
@@ -269,7 +269,7 @@ main (int argc, char *argv[])
   echo->Bind (Inet6SocketAddress (Ipv6Address::GetAny (), echoPort));
   echo->SetRecvCallback (MakeCallback (&EchoRecv));
 
-  /* ---- STA: TapBridge UseLocal (STA SupportsSendFrom()=false, UseBridge kullanılamaz) ---- */
+  /* ---- STA: TapBridge UseLocal (STA SupportsSendFrom()=false, UseBridge cannot be used) ---- */
   if (useTap)
     {
       TapBridgeHelper tap;
@@ -278,7 +278,7 @@ main (int argc, char *argv[])
       tap.Install (staNode.Get (0), staDev.Get (0));
     }
 
-  /* ---- İzler ---- */
+  /* ---- Traces ---- */
   phy.EnablePcap (tracePrefix + "-ap", apDev.Get (0), true);
   phy.EnablePcap (tracePrefix + "-sta", staDev.Get (0), true);
   AsciiTraceHelper ascii;

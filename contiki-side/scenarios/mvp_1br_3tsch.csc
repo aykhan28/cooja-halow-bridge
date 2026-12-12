@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- cooja-halow-bridge Faz 1B: 1 TSCH+RPL border router (Serial Socket :60001) + 3 tsch-udp-sender.
-     Topoloji (UDGM 50 m): BR(0,0), n2(30,0), n3(0,30) tek atlama; n4(60,0) yalnızca n2 üzerinden. -->
+<!-- cooja-halow-bridge Phase 1B: 1 TSCH+RPL border router (Serial Socket :60001) + 3 tsch-udp-sender.
+     Topology (UDGM 50 m): BR(0,0), n2(30,0), n3(0,30) one hop; n4(60,0) reachable only via n2. -->
 <simconf version="2023090101">
   <simulation>
     <title>mvp_1br_3tsch</title>
@@ -113,8 +113,8 @@
   <plugin>
     org.contikios.cooja.plugins.ScriptRunner
     <plugin_config>
-      <script>/* cooja-halow-bridge MVP: gerçek zaman (headless --no-gui speedlimit'i sıfırlar) + mote çıktısını testlog'a yaz;
-   wall_ms: host duvar saati -> Cooja sanal saat kayması doğrudan ölçülür (analysis/analyze_mvp.py) */
+      <script>/* cooja-halow-bridge MVP: real time (headless --no-gui resets the speed limit) + write mote output to the testlog;
+   wall_ms: host wall clock -> Cooja virtual-clock drift is measured directly (analysis/analyze_mvp.py) */
 TIMEOUT(600000, log.log("MVP sim timeout reached\n"); log.testOK());
 sim.setSpeedLimit(1.0);
 log.log("COOJA speedlimit=1.0 started\n");

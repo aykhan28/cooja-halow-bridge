@@ -1,139 +1,139 @@
-# Mimari: Cooja (TSCH+RPL) ↔ ns-3 (802.11ah) Eş-Simülasyon Köprüsü
+# Architecture: Cooja (TSCH+RPL) ↔ ns-3 (802.11ah) Co-Simulation Bridge
 
-## 1. Hedef
+## 1. Goal
 
-Contiki-NG düğümlerinden oluşan bir IEEE 802.15.4e TSCH + RPL ağı (Cooja'da) ile bir IEEE 802.11ah (Wi-Fi HaLow) ağını (ns-3-802.11ah'ta) tek bir uçtan uca IPv6 yolunda birleştirmek ve bu yolda **paket kaybı, gecikme ve iki simülatör arasındaki saat kaymasını** ölçmek.
+Connect an IEEE 802.15.4e TSCH + RPL network of Contiki-NG nodes (in Cooja) and an IEEE 802.11ah (Wi-Fi HaLow) network (in ns-3-802.11ah) over a single end-to-end IPv6 path, and measure **packet loss, latency, and clock drift between the two simulators** along that path.
 
 ```
  Cooja (Contiki-NG)                       Linux host (WSL2)                        ns-3-802.11ah
 ┌─────────────────────┐   serial socket  ┌───────────────────────┐  TAP (L2)   ┌─────────────────────────┐
-│ TSCH/RPL düğümleri  │ ───────────────▶ │ tunslip6 → tun0       │             │ TapBridge ⇄ ghost node  │
-│ rpl-border-router ──┼─ SLIP (TCP:60001)│  ip route / fwd       │ ◀─────────▶ │ S1G AP ⇄ STA'lar        │
-└─────────────────────┘                  │ bridge/ (ZMQ sync,    │   tap-ns3   │ RAW / TWT konfigürasyonu│
+│ TSCH/RPL nodes      │ ───────────────▶ │ tunslip6 → tun0       │             │ TapBridge ⇄ ghost node  │
+│ rpl-border-router ──┼─ SLIP (TCP:60001)│  ip route / fwd       │ ◀─────────▶ │ S1G AP ⇄ STAs           │
+└─────────────────────┘                  │ bridge/ (ZMQ sync,    │   tap-ns3   │ RAW / TWT configuration │
         ▲                                │  tap_router)          │             └─────────────────────────┘
-        │ ZMQ (lockstep, Faz 2)          └───────────────────────┘                        ▲
+        │ ZMQ (lockstep, Phase 2)        └───────────────────────┘                        ▲
         └─────────────────────────────── sync_broker ─────────────────────────────────────┘
 ```
 
-## 2. MVP: RealTime + TapBridge (Faz 1)
+## 2. MVP: RealTime + TapBridge (Phase 1)
 
-En az kodla çalışan ilk sürüm; iki simülatör de **duvar saatine** kilitlenir.
+Minimal-code initial version; both simulators are locked to **wall-clock time**.
 
-| Bileşen | Seçim | Not |
+| Component | Choice | Notes |
 |---|---|---|
-| Cooja hızı | Simülasyon hızı %100 (real-time) | `Simulation → speed limit 100%` veya `.csc` içinde ayar |
-| Cooja ↔ host | `rpl-border-router` + Serial Socket (Server) + `tunslip6` | host'ta `tun0`, prefix ör. `fd00::/64` |
-| ns-3 zamanlayıcı | `RealtimeSimulatorImpl` (`SimulatorImplementationType=ns3::RealtimeSimulatorImpl`, `HardLimit` ile) | `ChecksumEnabled=true` zorunlu |
+| Cooja speed | 100% simulation speed (real-time) | `Simulation → speed limit 100%` or configured in `.csc` |
+| Cooja ↔ host | `rpl-border-router` + Serial Socket (Server) + `tunslip6` | `tun0` on host, prefix e.g. `fd00::/64` |
+| ns-3 scheduler | `RealtimeSimulatorImpl` (`SimulatorImplementationType=ns3::RealtimeSimulatorImpl`, with `HardLimit`) | `ChecksumEnabled=true` required |
 | ns-3 ↔ host | `TapBridge` **UseLocal** (STA `SupportsSendFrom()=false`) | host `tap-ns3` MAC = STA MAC `02:00:00:00:00:01` (AID=1), `fd01::2/64` |
-| Yönlendirme | Ad alanı içinde IPv6 forwarding + statik rotalar (`fd00::/64`→`tun0`, `fd01::/64`→`tap-ns3`); NDP proxy opsiyonel (`--ndp-proxy`), yönlendirmeli tasarımda gerekmez | `bridge/tap_router.py` |
-| İzolasyon | `unshare -r -n -p -f -m --mount-proc --kill-child` (kullanıcı+ağ+PID ad alanı) | sudo gerekmez; host ağına dokunulmaz; çıkışta tüm süreç/arayüzler çekirdekçe temizlenir |
-| 802.11ah | S1G AP + STA'lar, RAW grupları, (destekleniyorsa) TWT | `ns3-side/` altında senaryo + konfig |
+| Routing | IPv6 forwarding + static routes inside namespace (`fd00::/64`→`tun0`, `fd01::/64`→`tap-ns3`); NDP proxy optional (`--ndp-proxy`), unnecessary in routed design | `bridge/tap_router.py` |
+| Isolation | `unshare -r -n -p -f -m --mount-proc --kill-child` (user+net+PID namespace) | no sudo required; host network untouched; all processes/interfaces cleaned up by kernel on exit |
+| 802.11ah | S1G AP + STAs, RAW groups, TWT (if supported) | scenario + config under `ns3-side/` |
 
-**Sınırlamalar:** Real-time modda her iki simülatör de hesaplama yüküne bağlı olarak geride kalabilir (Cooja'da çok düğüm, ns-3'te çok STA). Bu durumda ölçülen gecikme simülasyon değil host artefaktı içerir. Bu yüzden MVP'de:
-- ns-3 `HardLimit` aşımları ve Cooja hız düşüşleri loglanır,
-- `analysis/` betikleri Cooja sanal saati, ns-3 sim saati ve host monoton saati arasındaki ofseti ölçer (clock drift).
+**Limitations:** In real-time mode, either simulator can fall behind depending on computational load (many nodes in Cooja, many STAs in ns-3). In that case, measured latency includes host artifacts rather than pure simulation behavior. Therefore, in the MVP:
+- ns-3 `HardLimit` overruns and Cooja slowdowns are logged,
+- `analysis/` scripts measure the offset between Cooja virtual time, ns-3 sim time, and the host monotonic clock (clock drift).
 
-## 3. ZeroMQ Lockstep Senkronizasyonu (Faz 2)
+## 3. ZeroMQ Lockstep Synchronization (Phase 2)
 
-Real-time bağımlılığını kaldırmak için iki simülatör **sanal zamanda adım adım** ilerletilir.
+To eliminate the real-time dependency, both simulators advance **step by step in virtual time**.
 
-### Protokol (bridge/protocol.py)
-- Taşıma: ZeroMQ `ROUTER` (broker, `bridge/sync_broker.py`) ↔ `DEALER` (her simülatörde bir istemci).
-- Mesajlar JSON: `HELLO{name}`, `READY{name, t_us}`, `ADVANCE{until_us}`, `PKT{src, dst, t_us, len, id}`, `BYE`.
-- Zaman birimi: mikrosaniye (Cooja `sim.getSimulationTime()` µs; ns-3 `Simulator::Now().GetMicroSeconds()`).
+### Protocol (bridge/protocol.py)
+- Transport: ZeroMQ `ROUTER` (broker, `bridge/sync_broker.py`) ↔ `DEALER` (one client in each simulator).
+- Messages in JSON: `HELLO{name}`, `READY{name, t_us}`, `ADVANCE{until_us}`, `PKT{src, dst, t_us, len, id}`, `BYE`.
+- Time unit: microseconds (Cooja `sim.getSimulationTime()` µs; ns-3 `Simulator::Now().GetMicroSeconds()`).
 
-### Algoritma (sabit pencere, muhafazakâr)
-1. Broker her iki istemciden `HELLO` bekler.
-2. Pencere `Δ` (varsayılan 1 ms; TSCH slot uzunluğu 10 ms'den küçük, 802.11ah RAW slot çözünürlüğüyle uyumlu seçilmeli) ile `ADVANCE{until = T + Δ}` yayınlanır.
-3. Her simülatör `until` anına kadar olayları işler, durur ve `READY{t_us = until}` gönderir.
-4. İki `READY` de gelince `T ← T + Δ` ve 2. adıma dönülür.
-5. Pencere içinde sınırı geçen paketler bir sonraki pencerenin başında karşı tarafa enjekte edilir → **ek gecikme ≤ Δ** (lookahead hatası); analizde bu sınır raporlanır.
+### Algorithm (fixed window, conservative)
+1. The broker waits for `HELLO` from both clients.
+2. `ADVANCE{until = T + Δ}` is broadcast with window `Δ` (default 1 ms; must be smaller than the 10 ms TSCH slot length and compatible with 802.11ah RAW slot resolution).
+3. Each simulator processes events up to `until`, pauses, and sends `READY{t_us = until}`.
+4. Once both `READY` messages arrive, `T ← T + Δ` and execution returns to step 2.
+5. Packets crossing the boundary within a window are injected on the remote side at the start of the next window → **added latency ≤ Δ** (lookahead error); this bound is reported in the analysis.
 
-### Entegrasyon noktaları
-- **Cooja:** Contiki-NG Cooja'ya bir ScriptRunner betiği veya küçük bir Java eklentisi; her pencere sonunda simülasyonu duraklatıp broker'a `READY` gönderir.
-- **ns-3:** `DefaultSimulatorImpl` ile her `Δ`'da tekrarlayan bir olay, ZMQ `ADVANCE` gelene kadar bloklar. TapBridge real-time zorunluluğu nedeniyle Faz 2'de paketler TAP yerine ZMQ `PKT` mesajlarıyla ve `FdNetDevice`/özel `NetDevice` üzerinden taşınır.
+### Integration points
+- **Cooja:** A ScriptRunner script or a small Java plugin for Contiki-NG Cooja; pauses the simulation at the end of each window and sends `READY` to the broker.
+- **ns-3:** A recurring event every `Δ` under `DefaultSimulatorImpl` that blocks until a ZMQ `ADVANCE` arrives. Because TapBridge requires real-time mode, in Phase 2 packets are carried via ZMQ `PKT` messages and `FdNetDevice`/custom `NetDevice` instead of TAP.
 
-## 4. Ölçüm ve Doğrulama
+## 4. Measurement and Verification
 
-| Metrik | Kaynak | Betik |
+| Metric | Source | Script |
 |---|---|---|
-| PDR, kayıp | Cooja log (gönderim/alım seq), ns-3 trace, tshark | `analysis/` |
-| Uçtan uca gecikme | Paket id eşlemesi, her iki tarafta zaman damgası | `analysis/` |
-| Saat kayması | Cooja sanal saati vs ns-3 sim saati vs host monoton saati | `analysis/` |
+| PDR, loss | Cooja log (TX/RX seq), ns-3 trace, tshark | `analysis/` |
+| End-to-end latency | Packet id matching, timestamps on both sides | `analysis/` |
+| Clock drift | Cooja virtual clock vs ns-3 sim clock vs host monotonic clock | `analysis/` |
 
 
-## 5. Riskler
+## 5. Risks
 
-- `ns-3-802.11ah` eski bir ns-3 tabanlıdır (waf, eski C++); GCC 13 ile derleme yamaları gerekebilir.
-- WSL2'de `/dev/net/tun` mevcut, ancak TapBridge `tap-creator` için root/capability gerekir.
-- Real-time modda yüksek düğüm sayısı ölçümleri bozar → Faz 2 lockstep.
+- `ns-3-802.11ah` is based on an older ns-3 version (waf, legacy C++); build patches may be needed for GCC 13.
+- `/dev/net/tun` is available on WSL2, but TapBridge `tap-creator` requires root/capabilities.
+- High node counts distort measurements in real-time mode → Phase 2 lockstep.
 
-## 6. Fazlar
+## 6. Phases
 
-- **Faz 0:** Ortam kontrolü, klasör iskeleti, bu doküman.
-- **Faz 1A:** `third_party/` klonlama + Python 3.12/GCC 13 derleme yamaları. ✅
-- **Faz 1B:** RealTime + TapBridge MVP, TSCH UDP → 802.11ah RAW → AP echo uçtan uca. ✅ (bkz. §7)
-- **Faz 2:** ZeroMQ lockstep, Cooja ve ns-3 istemcileri (tasarım: [lockstep_design.md](lockstep_design.md)).
-- **Faz 3:** RAW/TWT parametre taraması, analiz ve raporlama.
+- **Phase 0:** Environment check, directory skeleton, this document.
+- **Phase 1A:** `third_party/` cloning + Python 3.12/GCC 13 build patches. ✅
+- **Phase 1B:** RealTime + TapBridge MVP, TSCH UDP → 802.11ah RAW → AP echo end-to-end. ✅ (see §7)
+- **Phase 2:** ZeroMQ lockstep, Cooja and ns-3 clients (design: [lockstep_design.md](lockstep_design.md)).
+- **Phase 3:** RAW/TWT parameter sweep, analysis, and reporting.
 
-## 7. Faz 1B: Uygulama ve Ölçüm Bulguları
+## 7. Phase 1B: Implementation and Measurement Findings
 
-### 7.1 Koşu mimarisi (`scripts/run_all.sh [süre]`)
+### 7.1 Run architecture (`scripts/run_all.sh [duration]`)
 
 ```
-unshare (user+net+pid ns, uid 0 ↦ kullanıcı)
+unshare (user+net+pid ns, uid 0 ↦ user)
  ├─ tap_router setup-tap   tap-ns3 (MAC=STA MAC, fd01::2/64), forwarding=1
- ├─ Cooja --no-gui         mvp_1br_3tsch.csc; ScriptRunner: sim.setSpeedLimit(1.0), her satıra wall_ms
+ ├─ Cooja --no-gui         mvp_1br_3tsch.csc; ScriptRunner: sim.setSpeedLimit(1.0), wall_ms on every line
  │    └─ SerialSocketServer :60001 (BR, mote 1)
  ├─ tunslip6 -a 127.0.0.1 -p 60001 -t tun0 fd00::1/64  → tap_router routes
  ├─ tshark -i tun0 -i tap-ns3 → mvp.pcap (pcapng)
- └─ halow_tap_bridge (RealtimeSimulatorImpl, TapBridge UseLocal, simTime=süre+5 → doğal bitiş, pcap flush)
+ └─ halow_tap_bridge (RealtimeSimulatorImpl, TapBridge UseLocal, simTime=duration+5 → natural exit, pcap flush)
 ```
-Çıktılar `logs/run-<ts>/`; analiz: `analysis/analyze_mvp.py [--run-dir ...]`.
+Outputs in `logs/run-<ts>/`; analysis: `analysis/analyze_mvp.py [--run-dir ...]`.
 
-### 7.2 Uçtan uca sonuçlar (60 s, 3 TSCH düğümü, 5 s periyot, 1 MHz S1G, tek RAW grubu 96.4 ms)
+### 7.2 End-to-end results (60 s, 3 TSCH nodes, 5 s period, 1 MHz S1G, single RAW group 96.4 ms)
 
-| Metrik | run-165142 | run-171919 |
+| Metric | run-165142 | run-171919 |
 |---|---|---|
 | Uplink PDR (TSCH → 802.11ah → AP `ECHO_RX`) | **25/25 (1.00)** | 25/25 (1.00) |
-| Uçtan uca echo PDR | **21/25 (0.84)** | 19/25 (0.76) |
-| RTT (düğüm saati) ort / p95 / maks | 274 / 722 / 943 ms | 172 / 263 / 350 ms |
-| 802.11ah segmenti (tap-ns3 istek → yanıt) ort / maks | **63 / 109 ms** | 66 / 115 ms |
-| Host yönlendirme tun0 → tap-ns3 ort | 1.4 ms (ilk paket ND: 35 ms) | — |
-| Kayıp yeri | 2× 802.11ah downlink, 2× TSCH downlink | 5× 802.11ah downlink, 1× TSCH downlink |
+| End-to-end echo PDR | **21/25 (0.84)** | 19/25 (0.76) |
+| RTT (node clock) avg / p95 / max | 274 / 722 / 943 ms | 172 / 263 / 350 ms |
+| 802.11ah segment (tap-ns3 request → reply) avg / max | **63 / 109 ms** | 66 / 115 ms |
+| Host routing tun0 → tap-ns3 avg | 1.4 ms (first packet ND: 35 ms) | — |
+| Loss location | 2× 802.11ah downlink, 2× TSCH downlink | 5× 802.11ah downlink, 1× TSCH downlink |
 
-Zayıf halka **802.11ah downlink**: AP yanıtı STA'nın TIM/RAW uyanıklık penceresine denk gelmediğinde 7 MAC denemesiyle düşüyor (AP pcap'inde yanıtların ~yarısı retry).
+Weak link is **802.11ah downlink**: when an AP reply misses the STA's TIM/RAW wake window, it is dropped after 7 MAC retries (~half of the replies in the AP pcap are retries).
 
-### 7.3 Saat kayması
+### 7.3 Clock drift
 
-- İlk rapordaki **Cooja `−56 ms/s`** değeri pcap tabanlı vekil ölçümdü (Cooja TX sim zamanı vs `tun0` varış zamanı; TSCH gecikmesini içerir) ve doğrusal eğim olarak yorumlanmıştı.
-- Doğrudan ölçüm (ScriptRunner satırlarına `wall_ms` eklendi, run-171919): 62.6 s'de toplam **−1987 ms**; bunun **2296 ms'i iki duraksamadan** (t≈30.6 s: 460 ms, t≈32.6 s: 1836 ms). Duraksamalar hariç sürekli eğim **+4.9 ms/s** (hız sınırlayıcı geride kalınca yetişmeye çalışıyor). Yani kayma sürekli değil, **basamaklı**.
-- ns-3 `RealtimeSimulatorImpl` (BestEffort): run-165142'de ≤1.9 ms; run-171919'da Cooja duraksamasıyla **aynı anda 342 ms** geride kaldı → host düzeyinde (WSL/JVM) takılma iki simülatörü birlikte etkiliyor.
-- Sonuç: real-time eşlemede ölçülen gecikme, simülasyon değil host artefaktı içerebilir → **Faz 2 lockstep** gerekçesi.
+- The **Cooja `−56 ms/s`** figure in the initial report was a pcap-based proxy measurement (Cooja TX sim time vs `tun0` arrival time; includes TSCH latency) and had been interpreted as a linear slope.
+- Direct measurement (`wall_ms` added to ScriptRunner lines, run-171919): total **−1987 ms** over 62.6 s; of this, **2296 ms came from two stalls** (t≈30.6 s: 460 ms, t≈32.6 s: 1836 ms). Excluding stalls, the steady slope is **+4.9 ms/s** (the speed limiter tries to catch up after falling behind). Thus, the drift is not continuous, but **stepwise**.
+- ns-3 `RealtimeSimulatorImpl` (BestEffort): ≤1.9 ms in run-165142; in run-171919 it fell behind by **342 ms at the exact same time** as the Cooja stall → host-level (WSL/JVM) stalls affect both simulators together.
+- Conclusion: latency measured under real-time coupling can contain host artifacts rather than simulation behavior → justification for **Phase 2 lockstep**.
 
-### 7.4 ns-3-802.11ah çatalında bulunan ve çözülen engeller
+### 7.4 Blockers discovered and resolved in the ns-3-802.11ah fork
 
-| Sorun | Çözüm |
+| Issue | Solution |
 |---|---|
-| `ApWifiMac::ForwardDown`: IPv6 multicast için sınırsız AID araması → t=0'da sonsuz döngü | kaynak yaması: `IsGroup()` + sınır kontrolü |
-| `EdcaTxopN`: `m_sleepList.find()->second` end() okuması (UB) | kaynak yaması |
-| AID = STA MAC son 13 biti; RAW grubu dışı AID → STA hiç iletmez | `staMac=…:01` (AID 1) |
-| Mac48 arayüzde link-local adres listeye eklenmiyor → ND başarısız + assert | senaryo link-local'i elle ekler |
-| TIM ile uyuyan STA AP multicast NS'ini kaçırır → echo ND'de takılır | AP default route = host link-local + PERMANENT ND kaydı |
-| TapBridge `tap-creator` `execlp` ile PATH'te aranır | `run_all.sh` PATH'e `build/src/tap-bridge` ekler |
+| `ApWifiMac::ForwardDown`: unbounded AID lookup for IPv6 multicast → infinite loop at t=0 | source patch: `IsGroup()` + bounds check |
+| `EdcaTxopN`: `m_sleepList.find()->second` dereferencing end() (UB) | source patch |
+| AID = lower 13 bits of STA MAC; AID outside RAW group → STA never transmits | `staMac=…:01` (AID 1) |
+| Link-local address not added to interface list on Mac48 interface → ND fails + assert | scenario manually adds link-local |
+| TIM-sleeping STA misses AP multicast NS → echo stalls in ND | AP default route = host link-local + PERMANENT ND entry |
+| TapBridge `tap-creator` searched via `execlp` in PATH | `run_all.sh` adds `build/src/tap-bridge` to PATH |
 
-## 8. Faz 2: Lockstep Eş-Simülasyon Bulguları
+## 8. Phase 2: Lockstep Co-Simulation Findings
 
-Ayrıntılar: `docs/lockstep_design.md` (§8 tablo ve bulgu bölümleri).
+Details: `docs/lockstep_design.md` (§8 table and findings sections).
 
-| | Faz 1B (RealTime + TapBridge) | Faz 2 (ZeroMQ lockstep) |
+| | Phase 1B (RealTime + TapBridge) | Phase 2 (ZeroMQ lockstep) |
 |---|---|---|
-| Zaman | iki bağımsız gerçek zaman saati | broker pencereleri Δ = L = 1 ms, sanal |
-| Saat kayması | −1987 ms / 62.6 s (2.3 s takılma) | **0.0 ms** (yapı gereği; ölçüldü) |
-| Tekrarlanabilirlik | yok | aynı seed → bayt-bayt aynı izler |
-| Ayrıcalık | `unshare` + tun/tap | yok (yalnız yerel TCP) |
-| 60 s koşu süresi | ≥ 60 s (gerçek zamana bağlı) | ≈ 22 s (ölçülen) |
+| Time | two independent real-time clocks | broker windows Δ = L = 1 ms, virtual |
+| Clock drift | −1987 ms / 62.6 s (2.3 s stall) | **0.0 ms** (by construction; measured) |
+| Reproducibility | none | same seed → byte-for-byte identical traces |
+| Privileges | `unshare` + tun/tap | none (local TCP only) |
+| 60 s run duration | ≥ 60 s (wall-clock bound) | ≈ 22 s (measured) |
 | Uplink / echo (60 s) | 25/25, 19–21/25 | 17/17, 14/17 (seed=1) |
 
-Çalıştırma: `scripts/build_cooja_lockstep.sh` (bir kez), `scripts/waf.sh build`, sonra
-`scripts/run_lockstep.sh 60` ve `analysis/analyze_lockstep.py <run_dir> --compare <run_dir2>`.
+Execution: `scripts/build_cooja_lockstep.sh` (once), `scripts/waf.sh build`, then
+`scripts/run_lockstep.sh 60` and `analysis/analyze_lockstep.py <run_dir> --compare <run_dir2>`.

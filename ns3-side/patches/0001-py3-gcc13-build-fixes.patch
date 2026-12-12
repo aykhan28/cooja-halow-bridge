@@ -348,7 +348,7 @@ index 0906fd317..450a61418 100644
  private:
    /**
 diff --git a/src/wifi/model/ap-wifi-mac.cc b/src/wifi/model/ap-wifi-mac.cc
-index 78cbdad11..d4068c933 100644
+index 78cbdad11..fda9d3bc0 100644
 --- a/src/wifi/model/ap-wifi-mac.cc
 +++ b/src/wifi/model/ap-wifi-mac.cc
 @@ -480,8 +480,25 @@ ApWifiMac::ForwardDown (Ptr<const Packet> packet, Mac48Address from,
@@ -356,9 +356,9 @@ index 78cbdad11..d4068c933 100644
  
    int aid = 0;
 -  if (!to.IsBroadcast ())
-+  // cooja-halow-bridge: IPv6 multicast (33:33:..) de grup adresidir; aşağıdaki AID araması
-+  // yalnızca unicast içindir. Ayrıca aramayı sınır kontrollü yap (eski hali end()'i okuyup
-+  // tabloda olmayan MAC için sonsuz döngüye giriyordu).
++  // cooja-halow-bridge: IPv6 multicast (33:33:..) is a group address too; the AID search below
++  // is for unicast only. The search is also bounds-checked (the old code read end() and looped
++  // forever for a MAC that is not in the table).
 +  if (!to.IsGroup ())
    {
 +	  bool known = false;
@@ -379,7 +379,7 @@ index 78cbdad11..d4068c933 100644
  		  if (m_AidToMacAddr.find(aid)->second == to)
  			  break;
 diff --git a/src/wifi/model/edca-txop-n.cc b/src/wifi/model/edca-txop-n.cc
-index f2f369748..4d9e37886 100644
+index f2f369748..775933b34 100644
 --- a/src/wifi/model/edca-txop-n.cc
 +++ b/src/wifi/model/edca-txop-n.cc
 @@ -554,7 +554,10 @@ EdcaTxopN::NotifyAccessGranted (void)
@@ -387,8 +387,8 @@ index f2f369748..4d9e37886 100644
            //while (1)
             // {
 -              if (!(!m_sleepList.find(m_currentHdr.GetAddr1())->second || m_sleepList.size ()== 0)) // "m_sleepList.size ()== 0" for non-ap stations
-+              // cooja-halow-bridge: grup adresleri (IPv6 multicast 33:33:..) ve listede olmayan hedefler
-+              // için find()==end() okunmasın (UB); yalnızca bilinen ve uyuyan unicast hedefte bekle
++              // cooja-halow-bridge: do not dereference find()==end() (UB) for group addresses (IPv6 multicast
++              // 33:33:..) or destinations missing from the list; only wait for a known, sleeping unicast peer
 +              std::map<Mac48Address, bool>::const_iterator sleepIt = m_sleepList.find (m_currentHdr.GetAddr1 ());
 +              if (!m_currentHdr.GetAddr1 ().IsGroup () && sleepIt != m_sleepList.end () && sleepIt->second)
                // no sleep 

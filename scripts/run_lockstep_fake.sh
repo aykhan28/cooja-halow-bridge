@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Faz 2.2b doğrulaması: sync_broker + ns-3 halow_lockstep_bridge + sahte Cooja (bridge/fake_client.py).
-# Gerçek zaman/ağ ad alanı/tap gerekmez; tüm zaman sanaldır.
-#   scripts/run_lockstep_fake.sh [sanal_s=10] [run_dir=logs/lockstep-fake-<ts>]
-# Ortam: DELTA_US (1000) LINK_US (1000) PERIOD_US (100000) START_US (1000000) JITTER_US (0) SEED (1)
+# Phase 2.2b verification: sync_broker + ns-3 halow_lockstep_bridge + fake Cooja (bridge/fake_client.py).
+# No real time / network namespace / tap required; all time is virtual.
+#   scripts/run_lockstep_fake.sh [sim_s=10] [run_dir=logs/lockstep-fake-<ts>]
+# Env: DELTA_US (1000) LINK_US (1000) PERIOD_US (100000) START_US (1000000) JITTER_US (0) SEED (1)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SIM_S="${1:-10}"
@@ -12,7 +12,7 @@ PERIOD_US="${PERIOD_US:-100000}"; START_US="${START_US:-1000000}"; JITTER_US="${
 NS3="$ROOT/third_party/ns-3-802.11ah"
 NS3_BIN="$NS3/build/scratch/halow_lockstep_bridge"
 PY="$ROOT/.venv/bin/python"
-[ -x "$NS3_BIN" ] || { echo "ns-3 ikilisi yok: scripts/waf.sh build" >&2; exit 1; }
+[ -x "$NS3_BIN" ] || { echo "ns-3 binary missing: scripts/waf.sh build" >&2; exit 1; }
 mkdir -p "$RUN_DIR"; RUN_DIR="$(cd "$RUN_DIR" && pwd)"
 EP="ipc://$RUN_DIR/broker.sock"
 END_US=$((SIM_S * 1000000))

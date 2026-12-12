@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# cooja-halow-bridge Faz 1B — RealTime + TapBridge MVP koşusu (tek komut).
+# cooja-halow-bridge Phase 1B — RealTime + TapBridge MVP run (single command).
 #
-#   scripts/run_all.sh [SÜRE_SN=60]
+#   scripts/run_all.sh [DURATION_S=60]
 #
-# Her şey `unshare` ile açılan izole bir kullanıcı+ağ+PID ad alanında çalışır:
-#   - sudo gerekmez (ad alanında CAP_NET_ADMIN var), host ağına dokunulmaz,
-#   - betik bitince ad alanındaki tüm süreçler ve tun0/tap-ns3 çekirdek tarafından da temizlenir.
+# Everything runs inside an isolated user+network+PID namespace created with `unshare`:
+#   - no sudo required (CAP_NET_ADMIN is available inside the namespace), host networking is untouched,
+#   - when the script exits, all processes in the namespace and tun0/tap-ns3 are cleaned up by the kernel.
 #
-# Sıra: 1) tap-ns3 (+forwarding)  2) Cooja headless  3) tunslip6 -> tun0 + rotalar
-#       4) ns-3 802.11ah TapBridge  5) tshark (tun0 + tap-ns3)  6) SÜRE sonunda temiz kapanış
+# Order: 1) tap-ns3 (+forwarding)  2) Cooja headless  3) tunslip6 -> tun0 + routes
+#        4) ns-3 802.11ah TapBridge  5) tshark (tun0 + tap-ns3)  6) clean shutdown after DURATION
 #
-# Çıktılar: logs/run-<ts>/ ve son koşunun kopyaları: logs/cooja.log, logs/ns3.log,
-#           logs/mvp.pcap (pcapng biçiminde, iki arayüz), logs/mvp.pcap.txt (tshark metin dökümü)
+# Outputs: logs/run-<ts>/ and copies of the latest run: logs/cooja.log, logs/ns3.log,
+#          logs/mvp.pcap (pcapng format, two interfaces), logs/mvp.pcap.txt (tshark text dump)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DURATION="${1:-${DURATION:-60}}"
@@ -25,23 +25,23 @@ PY="$ROOT/.venv/bin/python"
 STA_MAC="02:00:00:00:00:01"
 SERIAL_PORT=60001
 
-# ------------------------------------------------------------------ dış katman
+# ------------------------------------------------------------------ outer layer
 if [ "${HALOW_INNER:-0}" != "1" ]; then
   for f in "$TUNSLIP6" "$NS3_BIN" "$CSC" "$PY"; do
-    [ -e "$f" ] || { echo "eksik: $f (README / ns3-side/README.md derleme adımları)"; exit 1; }
+    [ -e "$f" ] || { echo "missing: $f (see build steps in README / ns3-side/README.md)"; exit 1; }
   done
-  command -v tshark >/dev/null || { echo "eksik: tshark"; exit 1; }
+  command -v tshark >/dev/null || { echo "missing: tshark"; exit 1; }
   TS=$(date +%Y%m%d-%H%M%S)
   export RUN_DIR="$ROOT/logs/run-$TS" HALOW_INNER=1 DURATION
-  # ad alanında uid 0 görünür; Java/Gradle user.home=/root sanmasın
+  # uid appears as 0 inside the namespace; prevent Java/Gradle from assuming user.home=/root
   export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$HOME/.gradle}" JAVA_TOOL_OPTIONS="-Duser.home=$HOME ${JAVA_TOOL_OPTIONS:-}"
   mkdir -p "$RUN_DIR"
-  echo "run dizini: $RUN_DIR (süre ${DURATION}s; çıktılar dosyaya yazılıyor)"
+  echo "run dir: $RUN_DIR (duration ${DURATION}s; outputs are written to files)"
   set +e
   unshare -r -n -p -f -m --mount-proc --kill-child bash "$0" "$DURATION" > "$RUN_DIR/orchestrator.log" 2>&1
   RC=$?
   set -e
-  # son koşunun kopyaları (istenen sabit yollar)
+  # copies of the latest run (expected fixed paths)
   cp -f "$RUN_DIR/cooja/COOJA.testlog" "$ROOT/logs/cooja.log" 2>/dev/null || true
   cp -f "$RUN_DIR/ns3.log" "$ROOT/logs/ns3.log" 2>/dev/null || true
   cp -f "$RUN_DIR/mvp.pcap" "$ROOT/logs/mvp.pcap" 2>/dev/null || true
@@ -52,30 +52,30 @@ if [ "${HALOW_INNER:-0}" != "1" ]; then
       -e ipv6.nxt -e udp.srcport -e udp.dstport -e udp.length -e icmpv6.type -e data.data \
       > "$ROOT/logs/mvp.pcap.txt" 2>"$RUN_DIR/tshark-dump.err" || true
   fi
-  echo "orchestrator exit=$RC  satır: $(wc -l < "$RUN_DIR/orchestrator.log")"
+  echo "orchestrator exit=$RC  lines: $(wc -l < "$RUN_DIR/orchestrator.log")"
   grep -E '^\[(OK|FAIL|STEP)\]' "$RUN_DIR/orchestrator.log" || true
   exit $RC
 fi
 
-# ------------------------------------------------------------------ iç katman (ad alanı, PID 1)
+# ------------------------------------------------------------------ inner layer (namespace, PID 1)
 step() { echo "[STEP] $(date +%T) $*"; }
 ok()   { echo "[OK]   $(date +%T) $*"; }
 fail() { echo "[FAIL] $(date +%T) $*"; }
 PIDS=()
 cleanup() {
-  step "kapanış: süreçler durduruluyor"
+  step "shutdown: stopping processes"
   for ((i=${#PIDS[@]}-1; i>=0; i--)); do kill -TERM -- "-${PIDS[i]}" 2>/dev/null || kill -TERM "${PIDS[i]}" 2>/dev/null || true; done
   sleep 3
   for p in "${PIDS[@]}"; do kill -KILL -- "-$p" 2>/dev/null || true; done
   "$PY" -m bridge.tap_router teardown --apply >/dev/null 2>&1 || true
-  ok "kapanış tamam"
+  ok "shutdown complete"
 }
 trap cleanup EXIT
 cd "$ROOT"
 ip link set lo up
 
-step "1) ağ arayüzleri: tap-ns3 (MAC=$STA_MAC, fd01::2/64), IPv6 forwarding"
-"$PY" -m bridge.tap_router setup-tap --apply --sta-mac "$STA_MAC" && ok "tap-ns3 hazır" || { fail "tap-ns3"; exit 1; }
+step "1) network interfaces: tap-ns3 (MAC=$STA_MAC, fd01::2/64), IPv6 forwarding"
+"$PY" -m bridge.tap_router setup-tap --apply --sta-mac "$STA_MAC" && ok "tap-ns3 ready" || { fail "tap-ns3"; exit 1; }
 
 step "2) Cooja headless: $CSC"
 mkdir -p "$RUN_DIR/cooja"
@@ -84,15 +84,15 @@ setsid "$COOJA/gradlew" --offline --no-daemon --quiet -p "$COOJA" run \
 PIDS+=($!)
 for i in $(seq 1 240); do
   ss -ltn | grep -q ":$SERIAL_PORT " && break
-  kill -0 "${PIDS[0]}" 2>/dev/null || { fail "Cooja erken çıktı"; exit 1; }
+  kill -0 "${PIDS[0]}" 2>/dev/null || { fail "Cooja exited early"; exit 1; }
   sleep 1
 done
-ss -ltn | grep -q ":$SERIAL_PORT " && ok "Cooja serial socket :$SERIAL_PORT dinliyor (${i}s)" || { fail "serial socket açılmadı"; exit 1; }
+ss -ltn | grep -q ":$SERIAL_PORT " && ok "Cooja serial socket listening on :$SERIAL_PORT (${i}s)" || { fail "serial socket did not open"; exit 1; }
 
 step "3) tunslip6 -> tun0 (fd00::1/64)"
 setsid "$TUNSLIP6" -a 127.0.0.1 -p "$SERIAL_PORT" -t tun0 -L fd00::1/64 > "$RUN_DIR/tunslip6.log" 2>&1 &
 PIDS+=($!)
-"$PY" -m bridge.tap_router routes --apply --wait-tun 30 && ok "tun0 + rotalar hazır" || { fail "tun0/rotalar"; exit 1; }
+"$PY" -m bridge.tap_router routes --apply --wait-tun 30 && ok "tun0 + routes ready" || { fail "tun0/routes"; exit 1; }
 ip -6 route > "$RUN_DIR/routes.txt"; ip -br addr > "$RUN_DIR/addrs.txt"
 
 step "5) tshark: tun0 + tap-ns3 -> mvp.pcap"
@@ -107,14 +107,14 @@ step "4) ns-3 802.11ah TapBridge (RealtimeSimulatorImpl), simTime=${NS3_SIMTIME}
     --tracePrefix="$RUN_DIR/ns3" > "$RUN_DIR/ns3.log" 2>&1; echo "NS3_EXIT=$?" >> "$RUN_DIR/ns3.log" ) &
 PIDS+=($!); NS3_PID=$!
 for i in $(seq 1 30); do grep -q STA_ASSOC "$RUN_DIR/ns3.log" 2>/dev/null && break; sleep 1; done
-grep -q STA_ASSOC "$RUN_DIR/ns3.log" && ok "ns-3 STA AP'ye bağlandı (${i}s)" || fail "STA association görülmedi"
+grep -q STA_ASSOC "$RUN_DIR/ns3.log" && ok "ns-3 STA associated with AP (${i}s)" || fail "STA association not observed"
 
-step "6) ölçüm penceresi ${DURATION}s"
+step "6) measurement window ${DURATION}s"
 sleep "$DURATION"
-# ns-3 kendi simTime'ı dolunca çıksın (pcap/.tr tamponları ancak böyle diske yazılır)
+# let ns-3 exit once its own simTime elapses (required for pcap/.tr buffers to flush to disk)
 for i in $(seq 1 40); do kill -0 "$NS3_PID" 2>/dev/null || break; sleep 1; done
-if kill -0 "$NS3_PID" 2>/dev/null; then fail "ns-3 zamanında bitmedi"
-elif grep -q '^NS3_EXIT=0$' "$RUN_DIR/ns3.log" && grep -q ' STOP' "$RUN_DIR/ns3.log"; then ok "ns-3 simTime sonunda temiz bitti"
-else fail "ns-3 hatayla çıktı: $(grep -m1 -E 'assert|msg=|NS3_EXIT' "$RUN_DIR/ns3.log" | cut -c1-160)"; fi
+if kill -0 "$NS3_PID" 2>/dev/null; then fail "ns-3 did not finish in time"
+elif grep -q '^NS3_EXIT=0$' "$RUN_DIR/ns3.log" && grep -q ' STOP' "$RUN_DIR/ns3.log"; then ok "ns-3 exited cleanly at end of simTime"
+else fail "ns-3 exited with error: $(grep -m1 -E 'assert|msg=|NS3_EXIT' "$RUN_DIR/ns3.log" | cut -c1-160)"; fi
 ip -6 neigh > "$RUN_DIR/neigh.txt" 2>&1 || true
-ok "süre doldu"
+ok "duration elapsed"
