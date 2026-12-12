@@ -200,7 +200,8 @@ class _Writers:
 
 
 def run(bind: str, clients: Iterable[str], window_us: int, link_delay_us: int, end_us: int,
-        trace: Path | None = None, csv: Path | None = None, recv_timeout_ms: int = 30000) -> dict[str, Any]:
+        trace: Path | None = None, csv: Path | None = None, recv_timeout_ms: int = 30000,
+        hello_timeout_ms: int | None = None) -> dict[str, Any]:
     """ZMQ ROUTER döngüsü. Dönüş: {"ok": bool, "reason": str, "stats": {...}, "t_us": int}."""
     import zmq
 
@@ -209,7 +210,7 @@ def run(bind: str, clients: Iterable[str], window_us: int, link_delay_us: int, e
     ctx = zmq.Context.instance()
     sock = ctx.socket(zmq.ROUTER)
     sock.setsockopt(zmq.LINGER, 1000)
-    sock.RCVTIMEO = recv_timeout_ms
+    sock.RCVTIMEO = hello_timeout_ms or recv_timeout_ms  # istemci başlangıcı (Cooja derleme) uzun sürebilir
     sock.bind(bind)
     ident: dict[str, bytes] = {}
     out = _Writers(trace, csv)
@@ -231,6 +232,7 @@ def run(bind: str, clients: Iterable[str], window_us: int, link_delay_us: int, e
             ident[core.register(m.body)] = zid
             log.info("HELLO %s prefixes=%s", m.body["name"], m.body.get("prefixes"))
         names_by_zid = {v: k for k, v in ident.items()}
+        sock.RCVTIMEO = recv_timeout_ms
 
         while not core.finished:
             deliveries = core.deliveries_for_window()
@@ -288,11 +290,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--trace", type=Path, help="deterministik teslim izi (JSONL)")
     ap.add_argument("--csv", type=Path, help="pencere başı CSV (duvar saati dahil)")
     ap.add_argument("--recv-timeout-ms", type=int, default=30000)
+    ap.add_argument("--hello-timeout-ms", type=int, help="HELLO bekleme zaman aşımı (varsayılan: recv)")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
-    r = run(a.bind, a.clients, a.window_us, a.link_delay_us, a.end_us, a.trace, a.csv, a.recv_timeout_ms)
+    r = run(a.bind, a.clients, a.window_us, a.link_delay_us, a.end_us, a.trace, a.csv, a.recv_timeout_ms,
+            a.hello_timeout_ms)
     print(json.dumps(r, ensure_ascii=False))
     return 0 if r["ok"] else 1
 

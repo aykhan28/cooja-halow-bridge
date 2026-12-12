@@ -155,10 +155,10 @@ Cooja mote'larının sürekli zamanlayıcıları yüzünden kazanç sınırlı; 
 | 2.1 ✅ | `bridge/protocol.py` v2 + `sync_broker.py` (soketsiz `LockstepCore` + ZMQ `run()`; toplu teslim, en uzun önek yönlendirme, t_rx'i içeren pencerede teslim, `late_us`, `--trace` JSONL / `--csv`) | `tests/test_sync_broker.py` 12 test ✓ (çift yönlü echo RTT = 2L+proc tam; aynı seed → iz bayt-bayt aynı) |
 | 2.2a ✅ | `bridge/fake_client.py` (ayrık olaylı sahte simülatör: source / echo) | 2.1 testlerinde kullanılıyor |
 | 2.2b ✅ | ns-3 `halow_lockstep_bridge.cc` (DefaultSimulatorImpl + Stop/Run, ZMQ C API DEALER, gömülü mini JSON; hayalet STA `Send` + promisc `RegisterProtocolHandler`) + `scripts/run_lockstep_fake.sh` | 10 s sanal / ~2.9 s duvar: 10 000 pencere, `now_mismatch=0`, `late=0`; uplink 84/84 (assoc @1.509 s öncesi 6 paket `MacTxDrop`), echo 67/84 (downlink kaybı Faz 1B ile aynı oranda, ~%80), RTT med 62 / p95 114 ms. İki koşu: teslim izi, istemci günlüğü, ns-3 olay günlüğü bayt-bayt aynı |
-| 2.2c | Cooja `LockstepPlugin` + `mvp_lockstep.csc` (speedlimit yok) | sahte ns-3 istemcisiyle: `?P/!P` el sıkışması, BR TSCH başlıyor, IPv6 çerçeveleri broker'da görünüyor |
-| 2.3 | Entegrasyon: `scripts/run_lockstep.sh [sim_s] [--delta-us] [--link-delay-us]` | 60 s **sanal** koşu; `analysis/analyze_mvp.py --lockstep` PDR/RTT |
-| 2.4 | Doğrulama | (a) **determinizm:** aynı seed ile iki koşu → `lockstep.csv` ve paket logları bayt-bayt aynı; (b) **saat kayması = 0** (her bariyerde iki tarafın `t_us`'si eşit, yapı gereği); (c) Faz 1B real-time ile PDR/RTT karşılaştırması; (d) Δ taraması (1, 5, 10 ms) → `late_us` ve sonuç duyarlılığı |
-| 2.5 | Dokümantasyon + commit `feat(phase2): ZeroMQ lockstep` | `architecture.md` §8 bulgular |
+| 2.3 ✅ (tasarımda 2.2c) | Cooja `halowbridge.LockstepBridgePlugin` (`contiki-side/cooja-lockstep/`, JeroMQ, `scripts/build_cooja_lockstep.sh`) + `contiki-side/scenarios/mvp_lockstep.csc` | `?P/!P` el sıkışması tunslip6'sız ✓; sahte ns-3 echo ile 60 s: 17/17 SLIP→broker, 17/17 echo enjekte, `late=0`, Cooja enjeksiyon kayması 0 µs |
+| 2.4a ✅ | `scripts/run_lockstep.sh [sim_s] [run_dir]` (`NS3=real|fake`, `SEED`, `DELTA_US`, `LINK_US`) + `analysis/analyze_lockstep.py [--compare]` | 60 s sanal ≈ 22–23 s duvar (≈2.7× gerçek zamandan hızlı), ağ ad alanı/sudo gerekmez |
+| 2.4b ✅ | Kabul (seed=1 ×2, seed=2) | uplink PDR 17/17, echo 14/17 (kayıplar halow_downlink), RTT med 106 / p95 212 ms; **saat kayması 0.0 ms** (31 enjeksiyonda planlanan t_rx − gerçekleşen = 0 µs, 3 tarafta 60 000 pencere, bitiş 60 000 000 µs); **seed=1 iki koşu: teslim izi, Cooja olayları, ns-3 olayları, sanal csv bayt-bayt aynı**; seed=2 dördü de farklı |
+| 2.5 | Δ taraması (1/5/10 ms), Faz 1B ile çoklu-seed karşılaştırma, pcap beacon yaması | açık |
 
 ## 9. Doğrulanan Kaynak Noktaları ve Riskler
 
@@ -188,3 +188,17 @@ Cooja ana döngü `Simulation.java:200-281`, `EventQueue` peek yok; ns-3 `Defaul
   (frame control `0x1c`) birkaç baytı koşudan koşuya değişiyor (işaretçi benzeri değerler) → fork'un beacon
   serileştirmesinde başlatılmamış alan. IPv6 veri çerçeveleri ve zaman damgaları aynı. Davranışı etkilemez;
   Faz 2.4 determinizm ölçütü pcap yerine olay/teslim izleri üzerinden yapılır (veya beacon yaması ayrı iş).
+
+### Faz 2.3–2.4 bulguları
+
+- **Eklenti yükleme:** Cooja `--config=<koşu>/cooja.user.properties` (`DEFAULT_PROJECTDIRS=contiki-side/cooja-lockstep`)
+  → proje `cooja.config` (`PLUGINS`, `JARFILES` = `lib/lockstep.jar` + JeroMQ + jnacl). `cooja.jar` Java 25 (class 69)
+  olduğundan eklenti Gradle'ın Cooja için indirdiği JDK 25 ile derlenir; Cooja build'ine dokunulmaz.
+- **Taşıma:** JeroMQ `ipc://` libzmq ile birlikte çalışmadığından gerçek koşular `tcp://127.0.0.1:<PORT>` kullanır.
+- **Seri yazma:** `ContikiRS232.writeArray` baytları `invokeSimulationThread` ile aynı sanal anda planlar; komut kuyruğu
+  ana döngüde her olaydan önce işlendiğinden enjeksiyon deterministiktir ve bariyerin bloklamasıyla çakışmaz.
+- **Ağ katılımı:** TSCH/RPL katılımı ~20 s sürüyor (uygulamalar ilk gönderimi ~20.6 s'de yapar); 10 s'lik izole test
+  yalnızca el sıkışma/pencere mekaniğini doğrular, paket akışı 60 s koşuda görülür.
+- **Segmentler (seed=1):** TSCH uplink med 22 ms; köprü+HaLow uplink sabit 4.24 ms (L=1 ms + boş kanalda RAW slot
+  içi iletim); HaLow downlink+köprü 10–110 ms (AP uyuyan STA için bir sonraki beacon/TIM'e kadar tamponlar);
+  TSCH downlink med 28 ms. Downlink kaybı Faz 1B ile aynı karakterde (fork RAW/TIM davranışı).

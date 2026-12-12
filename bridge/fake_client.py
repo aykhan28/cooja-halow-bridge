@@ -167,10 +167,11 @@ def main(argv=None) -> int:
     ap.add_argument("--start-us", type=int, default=1000, help="ilk gönderim zamanı")
     ap.add_argument("--log", type=Path, help="deterministik olay günlüğü (JSONL)")
     ap.add_argument("--connect", default="tcp://127.0.0.1:5555")
+    ap.add_argument("--recv-timeout-ms", type=int, default=10000)
     a = ap.parse_args(argv)
     sim = FakeSim(a.name, a.role, a.prefix, a.addr, a.peer, a.period_us, start_us=a.start_us,
                   jitter_us=a.jitter_us, proc_us=a.proc_us, seed=a.seed)
-    reason = sim.run(a.connect)
+    reason = sim.run(a.connect, a.recv_timeout_ms)
     if a.log:
         a.log.write_text("".join(json.dumps(e) + "\n" for e in sim.log))
     print(json.dumps({"name": a.name, "bye": reason, "events": len(sim.log)}))

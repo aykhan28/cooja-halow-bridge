@@ -1,0 +1,156 @@
+package halowbridge;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Broker protokol v2 mesajları için minimal JSON (Cooja sınıf yolunda JSON kütüphanesi yok).
+ * Değerler: Map (nesne), List (dizi), String, Long (tamsayı), Boolean, null. Kesirli sayı desteklenmez
+ * (protokolde yok) ve hata verir.
+ */
+public final class MiniJson {
+  private final String s;
+  private int i;
+
+  private MiniJson(String s) {
+    this.s = s;
+  }
+
+  public static Object parse(String s) {
+    var p = new MiniJson(s);
+    Object v = p.value();
+    p.ws();
+    if (p.i != s.length()) throw p.err("fazladan veri");
+    return v;
+  }
+
+  private IllegalArgumentException err(String m) {
+    return new IllegalArgumentException("JSON: " + m + " @" + i);
+  }
+
+  private void ws() {
+    while (i < s.length() && " \t\r\n".indexOf(s.charAt(i)) >= 0) i++;
+  }
+
+  private char peek() {
+    ws();
+    if (i >= s.length()) throw err("beklenmeyen son");
+    return s.charAt(i);
+  }
+
+  private void expect(char c) {
+    if (peek() != c) throw err("'" + c + "' bekleniyordu");
+    i++;
+  }
+
+  private Object value() {
+    char c = peek();
+    if (c == '{') {
+      i++;
+      var m = new LinkedHashMap<String, Object>();
+      if (peek() == '}') { i++; return m; }
+      while (true) {
+        String k = str();
+        expect(':');
+        m.put(k, value());
+        if (peek() == ',') { i++; continue; }
+        expect('}');
+        return m;
+      }
+    }
+    if (c == '[') {
+      i++;
+      var l = new ArrayList<Object>();
+      if (peek() == ']') { i++; return l; }
+      while (true) {
+        l.add(value());
+        if (peek() == ',') { i++; continue; }
+        expect(']');
+        return l;
+      }
+    }
+    if (c == '"') return str();
+    if (s.startsWith("true", i)) { i += 4; return Boolean.TRUE; }
+    if (s.startsWith("false", i)) { i += 5; return Boolean.FALSE; }
+    if (s.startsWith("null", i)) { i += 4; return null; }
+    int b = i;
+    if (s.charAt(i) == '-') i++;
+    while (i < s.length() && Character.isDigit(s.charAt(i))) i++;
+    if (b == i || (i < s.length() && ".eE".indexOf(s.charAt(i)) >= 0)) throw err("tamsayı bekleniyordu");
+    return Long.parseLong(s.substring(b, i));
+  }
+
+  private String str() {
+    expect('"');
+    var sb = new StringBuilder();
+    while (true) {
+      if (i >= s.length()) throw err("kapanmamış dize");
+      char c = s.charAt(i++);
+      if (c == '"') return sb.toString();
+      if (c != '\\') { sb.append(c); continue; }
+      char e = s.charAt(i++);
+      switch (e) {
+        case 'n' -> sb.append('\n');
+        case 't' -> sb.append('\t');
+        case 'r' -> sb.append('\r');
+        case 'b' -> sb.append('\b');
+        case 'f' -> sb.append('\f');
+        case 'u' -> { sb.append((char) Integer.parseInt(s.substring(i, i + 4), 16)); i += 4; }
+        default -> sb.append(e);
+      }
+    }
+  }
+
+  public static String quote(String v) {
+    var sb = new StringBuilder("\"");
+    for (char c : v.toCharArray()) {
+      switch (c) {
+        case '"' -> sb.append("\\\"");
+        case '\\' -> sb.append("\\\\");
+        case '\n' -> sb.append("\\n");
+        default -> {
+          if (c < 0x20) sb.append(String.format("\\u%04x", (int) c)); else sb.append(c);
+        }
+      }
+    }
+    return sb.append('"').toString();
+  }
+
+  @SuppressWarnings("unchecked")
+  public static Map<String, Object> obj(Object o, String key) {
+    Object v = o instanceof Map<?, ?> m ? m.get(key) : null;
+    if (!(v instanceof Map)) throw new IllegalArgumentException("protokol: '" + key + "' nesne değil");
+    return (Map<String, Object>) v;
+  }
+
+  public static String str(Map<String, Object> o, String key) {
+    if (!(o.get(key) instanceof String v)) throw new IllegalArgumentException("protokol: '" + key + "' dize değil");
+    return v;
+  }
+
+  public static long num(Map<String, Object> o, String key) {
+    if (!(o.get(key) instanceof Long v)) throw new IllegalArgumentException("protokol: '" + key + "' tamsayı değil");
+    return v;
+  }
+
+  @SuppressWarnings("unchecked")
+  public static List<Object> list(Map<String, Object> o, String key) {
+    Object v = o.get(key);
+    return v instanceof List ? (List<Object>) v : List.of();
+  }
+
+  public static String hex(byte[] b) {
+    var sb = new StringBuilder(b.length * 2);
+    for (byte x : b) sb.append(Character.forDigit((x >> 4) & 15, 16)).append(Character.forDigit(x & 15, 16));
+    return sb.toString();
+  }
+
+  public static byte[] unhex(String h) {
+    if (h.length() % 2 != 0) throw new IllegalArgumentException("data_hex tek uzunluklu");
+    byte[] o = new byte[h.length() / 2];
+    for (int k = 0; k < o.length; k++) o[k] = (byte) Integer.parseInt(h.substring(2 * k, 2 * k + 2), 16);
+    return o;
+  }
+}

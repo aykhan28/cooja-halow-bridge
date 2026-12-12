@@ -24,6 +24,17 @@ python3 -m pip install pyzmq         # bridge için
 python3 -m bridge.tap_router         # host yönlendirme planı (kuru çalıştırma)
 ```
 
+Faz 2 lockstep (sanal zaman, sudo/tap gerekmez):
+
+```bash
+scripts/fetch_deps.sh                # JeroMQ (bir kez, ağ gerekir)
+scripts/build_cooja_lockstep.sh      # Cooja eklentisi
+scripts/waf.sh build                 # ns-3 (halow_lockstep_bridge)
+scripts/run_lockstep.sh 60 logs/run-a                     # broker + Cooja + ns-3, 60 s sanal
+SEED=1 scripts/run_lockstep.sh 60 logs/run-b
+.venv/bin/python analysis/analyze_lockstep.py logs/run-a --compare logs/run-b --pretty
+```
+
 ## İzolasyon
 
 Sistemde kurulu başka Contiki-NG/ns-3 kopyaları kullanılmaz. Tüm yollar `third_party/` altını gösterir.

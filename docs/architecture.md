@@ -121,3 +121,19 @@ Zayıf halka **802.11ah downlink**: AP yanıtı STA'nın TIM/RAW uyanıklık pen
 | Mac48 arayüzde link-local adres listeye eklenmiyor → ND başarısız + assert | senaryo link-local'i elle ekler |
 | TIM ile uyuyan STA AP multicast NS'ini kaçırır → echo ND'de takılır | AP default route = host link-local + PERMANENT ND kaydı |
 | TapBridge `tap-creator` `execlp` ile PATH'te aranır | `run_all.sh` PATH'e `build/src/tap-bridge` ekler |
+
+## 8. Faz 2: Lockstep Eş-Simülasyon Bulguları
+
+Ayrıntılar: `docs/lockstep_design.md` (§8 tablo ve bulgu bölümleri).
+
+| | Faz 1B (RealTime + TapBridge) | Faz 2 (ZeroMQ lockstep) |
+|---|---|---|
+| Zaman | iki bağımsız gerçek zaman saati | broker pencereleri Δ = L = 1 ms, sanal |
+| Saat kayması | −1987 ms / 62.6 s (2.3 s takılma) | **0.0 ms** (yapı gereği; ölçüldü) |
+| Tekrarlanabilirlik | yok | aynı seed → bayt-bayt aynı izler |
+| Ayrıcalık | `unshare` + tun/tap | yok (yalnız yerel TCP) |
+| 60 s koşu süresi | ≥ 60 s (gerçek zamana bağlı) | ≈ 22 s (ölçülen) |
+| Uplink / echo (60 s) | 25/25, 19–21/25 | 17/17, 14/17 (seed=1) |
+
+Çalıştırma: `scripts/build_cooja_lockstep.sh` (bir kez), `scripts/waf.sh build`, sonra
+`scripts/run_lockstep.sh 60` ve `analysis/analyze_lockstep.py <run_dir> --compare <run_dir2>`.
