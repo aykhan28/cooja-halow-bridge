@@ -39,7 +39,8 @@ venv/
 .DS_Store
 
 # Claude local settings
-.claude/settings.local.json
+.claude/
+CLAUDE.md
 
 # User-local scratch file
 ssss.txt

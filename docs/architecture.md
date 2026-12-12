@@ -61,6 +61,7 @@ To eliminate the real-time dependency, both simulators advance **step by step in
 | End-to-end latency | Packet id matching, timestamps on both sides | `analysis/` |
 | Clock drift | Cooja virtual clock vs ns-3 sim clock vs host monotonic clock | `analysis/` |
 
+Long logs are summarized by the scripts in `analysis/`, which print short JSON reports.
 
 ## 5. Risks
 
